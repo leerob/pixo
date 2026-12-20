@@ -1,6 +1,20 @@
 # Codebase Size Comparison Report
 
-**Generated:** December 28, 2025
+## Current regression checks
+
+The audit added [13 integration checks](../tests/invariants.rs) for decoded
+pixels, progressive scan order, transparency, quantization quality, bounded
+allocation, resize behavior, LZ77 cache reuse and DEFLATE block boundaries.
+Unit checks cover forward and inverse cosine transforms, malformed streams
+and CLI JSON. CRC and Adler tests that previously had ignore attributes
+are enabled. Browser checks include exact resized dimensions and archive
+entries with colliding names. See the [audit](../AUDIT.md) for test counts
+and environment limits.
+
+## Historical snapshot from December 28, 2025
+
+All size and coverage figures below refer to the original snapshot.
+Line coverage was not measured again during this audit.
 
 This document provides a comprehensive comparison of codebase sizes between `pixo` and other image compression libraries referenced in the benchmarks, including Rust, C/C++, and JavaScript/Node.js ecosystems.
 

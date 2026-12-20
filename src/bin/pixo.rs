@@ -4,13 +4,14 @@
 //! Supports PNG, JPEG, and PPM/PGM input formats.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Cursor, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, ValueEnum};
 
 use pixo::decode::{decode_jpeg as pixo_decode_jpeg, decode_png as pixo_decode_png};
+use pixo::decode::{MAX_INPUT_BYTES, MAX_PIXELS};
 use pixo::jpeg::{JpegOptions, Subsampling};
 use pixo::png::{FilterStrategy, PngOptions};
 use pixo::ColorType;
@@ -63,8 +64,8 @@ struct Args {
     compression: Option<u8>,
 
     /// JPEG chroma subsampling
-    #[arg(long, value_enum, default_value = "s444")]
-    subsampling: SubsamplingArg,
+    #[arg(long, value_enum)]
+    subsampling: Option<SubsamplingArg>,
 
     /// PNG filter strategy
     #[arg(long, value_enum)]
@@ -188,112 +189,16 @@ struct DecodedImage {
     input_format: &'static str,
 }
 
-/// Detect input format from file header bytes.
-fn detect_format(path: &PathBuf) -> Result<&'static str, Box<dyn std::error::Error>> {
-    let mut file = File::open(path)?;
-    let mut header = [0u8; 8];
-    file.read_exact(&mut header)?;
-
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
-    if header.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return Ok("png");
+/// Bound both file and piped input before decoding.
+fn read_input(reader: impl Read) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut data = Vec::new();
+    reader
+        .take(MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > MAX_INPUT_BYTES {
+        return Err("Input exceeds 256 MiB".into());
     }
-
-    // JPEG: FF D8 FF
-    if header.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Ok("jpeg");
-    }
-
-    // PPM: P6
-    if header.starts_with(b"P6") {
-        return Ok("ppm");
-    }
-
-    // PGM: P5
-    if header.starts_with(b"P5") {
-        return Ok("pgm");
-    }
-
-    Err("Unknown image format. Supported: PNG, JPEG, PPM (P6), PGM (P5)".into())
-}
-
-fn decode_png(path: &PathBuf) -> Result<DecodedImage, Box<dyn std::error::Error>> {
-    let data = fs::read(path)?;
-    let img = pixo_decode_png(&data)?;
-
-    Ok(DecodedImage {
-        width: img.width,
-        height: img.height,
-        pixels: img.pixels,
-        color_type: img.color_type,
-        input_format: "PNG",
-    })
-}
-
-fn decode_jpeg(path: &PathBuf) -> Result<DecodedImage, Box<dyn std::error::Error>> {
-    let data = fs::read(path)?;
-    let img = pixo_decode_jpeg(&data)?;
-
-    Ok(DecodedImage {
-        width: img.width,
-        height: img.height,
-        pixels: img.pixels,
-        color_type: img.color_type,
-        input_format: "JPEG",
-    })
-}
-
-/// Decode a PPM (P6) or PGM (P5) file.
-fn decode_pnm(path: &PathBuf) -> Result<DecodedImage, Box<dyn std::error::Error>> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::new(file);
-
-    // Read magic number
-    let mut magic = String::new();
-    read_token(&mut reader, &mut magic)?;
-
-    let (color_type, input_format) = match magic.as_str() {
-        "P5" => (ColorType::Gray, "PGM"),
-        "P6" => (ColorType::Rgb, "PPM"),
-        _ => {
-            return Err(
-                format!("Unsupported format '{magic}'. Expected P5 (PGM) or P6 (PPM)",).into(),
-            )
-        }
-    };
-
-    // Read dimensions
-    let mut token = String::new();
-
-    read_token(&mut reader, &mut token)?;
-    let width: u32 = token.parse()?;
-
-    token.clear();
-    read_token(&mut reader, &mut token)?;
-    let height: u32 = token.parse()?;
-
-    token.clear();
-    read_token(&mut reader, &mut token)?;
-    let max_val: u32 = token.parse()?;
-
-    if max_val != 255 {
-        return Err(format!("Unsupported max value {max_val}. Only 8-bit (255) supported",).into());
-    }
-
-    // Read pixel data
-    let bytes_per_pixel = color_type.bytes_per_pixel();
-    let expected_size = width as usize * height as usize * bytes_per_pixel;
-
-    let mut pixels = vec![0u8; expected_size];
-    reader.read_exact(&mut pixels)?;
-
-    Ok(DecodedImage {
-        width,
-        height,
-        pixels,
-        color_type,
-        input_format,
-    })
+    Ok(data)
 }
 
 /// Read next whitespace-delimited token, skipping comments.
@@ -328,17 +233,16 @@ fn read_token<R: BufRead>(reader: &mut R, token: &mut String) -> std::io::Result
             continue;
         }
 
+        if token.len() >= 32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PNM token too long",
+            ));
+        }
         token.push(ch);
     }
 
     Ok(())
-}
-
-/// Read all bytes from stdin
-fn read_stdin() -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let mut buffer = Vec::new();
-    io::stdin().read_to_end(&mut buffer)?;
-    Ok(buffer)
 }
 
 /// Detect format from raw bytes
@@ -368,17 +272,6 @@ fn detect_format_from_bytes(data: &[u8]) -> Result<&'static str, Box<dyn std::er
     }
 
     Err("Unknown image format. Supported: PNG, JPEG, PPM (P6), PGM (P5)".into())
-}
-
-fn load_image(path: &PathBuf) -> Result<DecodedImage, Box<dyn std::error::Error>> {
-    let format = detect_format(path)?;
-
-    match format {
-        "png" => decode_png(path),
-        "jpeg" => decode_jpeg(path),
-        "ppm" | "pgm" => decode_pnm(path),
-        _ => Err(format!("Unsupported format: {format}").into()),
-    }
 }
 
 fn load_image_from_bytes(data: Vec<u8>) -> Result<DecodedImage, Box<dyn std::error::Error>> {
@@ -420,7 +313,7 @@ fn decode_pnm_from_bytes(
     data: Vec<u8>,
     format_hint: &str,
 ) -> Result<DecodedImage, Box<dyn std::error::Error>> {
-    let mut reader = BufReader::new(Cursor::new(data));
+    let mut reader = &data[..];
 
     // Read magic number
     let mut magic = String::new();
@@ -459,12 +352,12 @@ fn decode_pnm_from_bytes(
         return Err(format!("Unsupported max value {max_val}. Only 8-bit (255) supported").into());
     }
 
-    // Read pixel data
-    let bytes_per_pixel = color_type.bytes_per_pixel();
-    let expected_size = width as usize * height as usize * bytes_per_pixel;
-
-    let mut pixels = vec![0u8; expected_size];
-    reader.read_exact(&mut pixels)?;
+    let count = u64::from(width) * u64::from(height);
+    if count == 0 || count > MAX_PIXELS {
+        return Err("Invalid or excessive PNM dimensions".into());
+    }
+    let size = count as usize * color_type.bytes_per_pixel();
+    let pixels = reader.get(..size).ok_or("Truncated PNM pixels")?.to_vec();
 
     Ok(DecodedImage {
         width,
@@ -480,7 +373,9 @@ fn to_grayscale(pixels: &[u8], color_type: ColorType) -> Vec<u8> {
         ColorType::Gray => pixels.to_vec(),
         ColorType::GrayAlpha => pixels.iter().step_by(2).copied().collect(),
         ColorType::Rgb => pixels
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .map(|rgb| {
                 // ITU-R BT.601 luma coefficients
                 let r = rgb[0] as u32;
@@ -490,7 +385,9 @@ fn to_grayscale(pixels: &[u8], color_type: ColorType) -> Vec<u8> {
             })
             .collect(),
         ColorType::Rgba => pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|rgba| {
                 let r = rgba[0] as u32;
                 let g = rgba[1] as u32;
@@ -503,7 +400,9 @@ fn to_grayscale(pixels: &[u8], color_type: ColorType) -> Vec<u8> {
 
 fn rgba_to_rgb(pixels: &[u8]) -> Vec<u8> {
     pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|rgba| [rgba[0], rgba[1], rgba[2]])
         .collect()
 }
@@ -539,6 +438,23 @@ fn print_concise_help() {
     eprintln!("For more options, run: pixo --help");
 }
 
+// Paths may contain quotes, newlines and other control characters.
+fn escape_json(value: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\0'..='\x1f' => write!(out, "\\u{:04x}", ch as u32).unwrap(),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
 
@@ -551,21 +467,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Load input image
     let start = Instant::now();
-    let img = if is_stdin {
-        let data = read_stdin().map_err(|e| format!("Can't read from stdin: {e}"))?;
-        load_image_from_bytes(data)?
+    let data = if is_stdin {
+        read_input(io::stdin().lock())?
     } else {
-        load_image(&args.input).map_err(|e| {
-            if args.input.exists() {
-                format!("Can't read '{}': {e}", args.input.display())
-            } else {
-                format!(
-                    "File not found: '{}'. Check that the path is correct.",
-                    args.input.display()
-                )
-            }
-        })?
+        read_input(
+            File::open(&args.input)
+                .map_err(|e| format!("Cannot open '{}': {e}", args.input.display()))?,
+        )?
     };
+    let input_size = data.len() as u64;
+    let img = load_image_from_bytes(data)?;
     let load_time = start.elapsed();
 
     let width = img.width;
@@ -669,11 +580,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 builder = builder.filter_strategy(FilterStrategy::AdaptiveFast);
             }
 
+            if args.png_reduce_color {
+                builder = builder.reduce_color_type(true).reduce_palette(true);
+            }
+            if args.png_strip_metadata {
+                builder = builder.strip_metadata(true);
+            }
             let options = builder
                 .optimize_alpha(args.png_optimize_alpha)
-                .reduce_color_type(args.png_reduce_color)
-                .strip_metadata(args.png_strip_metadata)
-                .reduce_palette(args.png_reduce_color)
                 .verbose_filter_log(args.verbose)
                 .build();
 
@@ -712,7 +626,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let options = JpegOptions::builder(width, height)
                 .color_type(color_type)
                 .quality(args.quality)
-                .subsampling(args.subsampling.into())
+                .subsampling(
+                    args.subsampling
+                        .map_or(base_options.subsampling, Into::into),
+                )
                 .restart_interval(if args.jpeg_restart_interval == 0 {
                     base_options.restart_interval
                 } else {
@@ -741,13 +658,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let encode_time = encode_start.elapsed();
 
     // Report results
-    let input_size = if is_stdin {
-        // For stdin, use the raw pixel data size as a rough estimate
-        // (actual compressed input size is unknown)
-        (width * height * color_type.bytes_per_pixel() as u32) as u64
-    } else {
-        fs::metadata(&args.input)?.len()
-    };
     let output_size = output_data.len() as u64;
     let ratio = if input_size > 0 {
         (output_size as f64 / input_size as f64) * 100.0
@@ -766,13 +676,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         output_path.display().to_string()
     };
 
+    let report = || {
+        let input = escape_json(&input_display);
+        let output = escape_json(&output_display);
+        let dry = if args.dry_run {
+            r#""dry_run":true,"#
+        } else {
+            ""
+        };
+        format!(
+            r#"{{{dry}"input":"{input}","output":"{output}","input_size":{input_size},"output_size":{output_size},"ratio":{ratio:.1}}}"#
+        )
+    };
+
     // Write output (unless dry-run)
     if args.dry_run {
         if !args.quiet {
             if args.json {
-                println!(
-                    r#"{{"dry_run":true,"input":"{input_display}","output":"{output_display}","input_size":{input_size},"output_size":{output_size},"ratio":{ratio:.1}}}"#
-                );
+                println!("{}", report());
             } else {
                 eprintln!("Dry run: would write to {output_display}");
                 println!(
@@ -811,10 +732,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     if args.json {
-        let json_output = format!(
-            r#"{{"input":"{input_display}","output":"{output_display}","input_size":{input_size},"output_size":{output_size},"ratio":{ratio:.1}}}"#
-        );
-        print_results(&json_output);
+        print_results(&report());
     } else if args.verbose {
         eprintln!("Output: {output_display}");
         eprintln!("  Encode time: {encode_time:.2?}");
@@ -1128,5 +1046,13 @@ mod tests {
         assert_eq!(ColorType::GrayAlpha.bytes_per_pixel(), 2);
         assert_eq!(ColorType::Rgb.bytes_per_pixel(), 3);
         assert_eq!(ColorType::Rgba.bytes_per_pixel(), 4);
+    }
+
+    #[test]
+    fn json_paths_escape_control_characters_and_quotes() {
+        assert_eq!(
+            super::escape_json("a\n\"\\\t.png"),
+            r#"a\u000a\"\\\u0009.png"#
+        );
     }
 }

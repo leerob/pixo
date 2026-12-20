@@ -72,27 +72,25 @@ const STORED_LITERAL_ONLY_BYTES: usize = 8 * 1024;
 /// Minimum cost improvement (in bits) required to justify block splitting.
 const BLOCK_SPLIT_MIN_IMPROVEMENT_BITS: f64 = 10.0;
 
-/// Global pool of reusable deflaters keyed by compression level.
-/// Mutex-protected to allow reuse across threads while avoiding RefCell/thread-local costs.
-static DEFLATE_REUSE: LazyLock<Vec<Mutex<Deflater>>> = LazyLock::new(|| {
-    (0..=9)
-        .map(|level| Mutex::new(Deflater::new(level.max(1) as u8)))
-        .collect()
-});
+// Borrow one encoder per level without holding a lock during compression.
+// Concurrent callers can work independently. Avoid retaining large token
+// buffers after an unusually large image.
+static DEFLATE_REUSE: [Mutex<Option<Deflater>>; 9] = [const { Mutex::new(None) }; 9];
 
 #[inline]
 fn with_reusable_deflater<T>(level: u8, f: impl FnOnce(&mut Deflater) -> T) -> T {
     let level = level.clamp(1, 9);
-    let idx = level as usize;
-    let pool = DEFLATE_REUSE
-        .get(idx)
-        .unwrap_or_else(|| panic!("deflater pool missing for level {level}"));
-    let mut guard = pool.lock().expect("deflater mutex poisoned");
-    // If pool was initialized with different level (future-proof), refresh it.
-    if guard.level() != level {
-        *guard = Deflater::new(level);
+    let slot = &DEFLATE_REUSE[level as usize - 1];
+    let mut encoder = slot
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or_else(|| Deflater::new(level));
+    let result = f(&mut encoder);
+    if encoder.tokens.capacity() <= 1 << 20 && encoder.packed_tokens.capacity() <= 1 << 20 {
+        *slot.lock().unwrap() = Some(encoder);
     }
-    f(&mut guard)
+    result
 }
 
 #[inline]
@@ -293,6 +291,23 @@ pub fn deflate_optimal(data: &[u8], iterations: usize) -> Vec<u8> {
         return empty_deflate_fixed_block();
     }
 
+    // Limit the dynamic programming and match cache working sets on
+    // large images. Blocks share a bit writer so there is no inter-block padding.
+    const BLOCK: usize = 1 << 20;
+    if data.len() <= BLOCK {
+        return optimal_block(data, iterations).0;
+    }
+    let mut writer = BitWriter64::with_capacity(estimated_deflate_size(data.len(), 9));
+    let chunks = data.chunks(BLOCK);
+    let count = chunks.len();
+    for (i, chunk) in chunks.enumerate() {
+        let (_, tokens) = optimal_block(chunk, iterations);
+        write_dynamic_huffman_block(&mut writer, &tokens, i + 1 == count);
+    }
+    writer.finish()
+}
+
+fn optimal_block(data: &[u8], iterations: usize) -> (Vec<u8>, Vec<Token>) {
     let mut lz77 = Lz77Compressor::new(9); // Use max chain length for optimal parsing
 
     // Initial greedy pass for baseline statistics
@@ -302,7 +317,7 @@ pub fn deflate_optimal(data: &[u8], iterations: usize) -> Vec<u8> {
     // Encode initial result
     let est_bytes = estimated_deflate_size(data.len(), 9);
     let mut best_output = encode_dynamic_huffman_with_capacity(&initial_tokens, est_bytes);
-    let mut best_size = best_output.len();
+    let mut best_tokens = initial_tokens;
 
     // Track previous cost for convergence detection
     let mut prev_cost = f32::MAX;
@@ -321,11 +336,6 @@ pub fn deflate_optimal(data: &[u8], iterations: usize) -> Vec<u8> {
 
         // Encode and check size
         let output = encode_dynamic_huffman_with_capacity(&tokens, est_bytes);
-        if output.len() < best_size {
-            best_size = output.len();
-            best_output = output;
-        }
-
         // Update statistics for next iteration
         let (new_lit_counts, new_dist_counts) = count_symbols(&tokens);
 
@@ -338,6 +348,10 @@ pub fn deflate_optimal(data: &[u8], iterations: usize) -> Vec<u8> {
             })
             .sum();
 
+        if output.len() < best_output.len() {
+            best_output = output;
+            best_tokens = tokens;
+        }
         if iter > 2 && (prev_cost - cost).abs() < cost * 0.001 {
             // Converged
             break;
@@ -353,7 +367,7 @@ pub fn deflate_optimal(data: &[u8], iterations: usize) -> Vec<u8> {
         }
     }
 
-    best_output
+    (best_output, best_tokens)
 }
 
 #[must_use]

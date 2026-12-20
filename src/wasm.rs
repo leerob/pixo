@@ -8,14 +8,8 @@
 //! ```bash
 //! # Install wasm target and wasm-bindgen
 //! rustup target add wasm32-unknown-unknown
-//! cargo install wasm-bindgen-cli
-//!
-//! # Build (if using Homebrew Rust, may need: RUSTC=~/.cargo/bin/rustc)
-//! cargo build --target wasm32-unknown-unknown --release --features wasm
-//!
-//! # Generate JS bindings
-//! wasm-bindgen --target web --out-dir web/src/lib/pixo-wasm --out-name pixo \
-//!   target/wasm32-unknown-unknown/release/pixo.wasm
+//! cargo install --locked wasm-bindgen-cli --version 0.2.130
+//! node web/scripts/build-wasm.mjs
 //! ```
 //!
 //! # Example (JavaScript)

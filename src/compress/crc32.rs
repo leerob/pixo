@@ -40,8 +40,8 @@ pub fn crc32(data: &[u8]) -> u32 {
     let tables = &*CRC_TABLES;
 
     // Process 8 bytes at a time using slicing-by-8.
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, tail) = data.as_chunks::<8>();
+    for chunk in chunks {
         let low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
 
@@ -57,7 +57,7 @@ pub fn crc32(data: &[u8]) -> u32 {
             ^ tables[0][((high >> 24) & 0xFF) as usize];
     }
 
-    for &b in chunks.remainder() {
+    for &b in tail {
         let idx = ((crc ^ b as u32) & 0xFF) as usize;
         crc = (crc >> 8) ^ tables[0][idx];
     }

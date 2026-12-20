@@ -74,8 +74,8 @@ pub fn adler32(data: &[u8]) -> u32 {
     {
         match *X86_SIMD_LEVEL {
             X86SimdLevel::Avx2 => unsafe { x86_64::adler32_avx2(data) },
-            X86SimdLevel::Ssse3 | X86SimdLevel::Sse2 => unsafe { x86_64::adler32_ssse3(data) },
-            X86SimdLevel::Scalar => fallback::adler32(data),
+            X86SimdLevel::Ssse3 => unsafe { x86_64::adler32_ssse3(data) },
+            X86SimdLevel::Sse2 | X86SimdLevel::Scalar => fallback::adler32(data),
         }
     }
 
@@ -111,6 +111,11 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// Compute match length between two positions using the best available implementation.
 #[inline]
 pub fn match_length(data: &[u8], pos1: usize, pos2: usize, max_len: usize) -> usize {
+    let available = data.len().saturating_sub(pos1.max(pos2));
+    let max_len = max_len.min(available);
+    if max_len == 0 {
+        return 0;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         match *X86_SIMD_LEVEL {
@@ -180,6 +185,11 @@ pub fn filter_sub(row: &[u8], bpp: usize, output: &mut Vec<u8>) {
 /// Apply Up filter using the best available implementation.
 #[inline]
 pub fn filter_up(row: &[u8], prev_row: &[u8], output: &mut Vec<u8>) {
+    assert_eq!(
+        row.len(),
+        prev_row.len(),
+        "PNG rows must have equal lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         match *X86_SIMD_LEVEL {
@@ -203,6 +213,11 @@ pub fn filter_up(row: &[u8], prev_row: &[u8], output: &mut Vec<u8>) {
 /// Apply Average filter using the best available implementation.
 #[inline]
 pub fn filter_average(row: &[u8], prev_row: &[u8], bpp: usize, output: &mut Vec<u8>) {
+    assert_eq!(
+        row.len(),
+        prev_row.len(),
+        "PNG rows must have equal lengths"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         match *X86_SIMD_LEVEL {
@@ -225,6 +240,11 @@ pub fn filter_average(row: &[u8], prev_row: &[u8], bpp: usize, output: &mut Vec<
 /// Apply Paeth filter using the best available implementation.
 #[inline]
 pub fn filter_paeth(row: &[u8], prev_row: &[u8], bpp: usize, output: &mut Vec<u8>) {
+    assert_eq!(
+        row.len(),
+        prev_row.len(),
+        "PNG rows must have equal lengths"
+    );
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { aarch64::filter_paeth_neon(row, prev_row, bpp, output) };

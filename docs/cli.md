@@ -1,6 +1,11 @@
 # CLI
 
-The pixo command-line tool for image compression.
+Input from files and stdin is capped at 256 MiB and 67,108,864 pixels.
+See the [native decoder limits](./decoding.md) for PNG and JPEG details.
+Lossless PNG presets retain RGB values under fully transparent pixels.
+Use `--png-optimize-alpha` to discard those hidden colors explicitly.
+JSON reports include the number of bytes read from stdin. When image
+bytes go to stdout, the CLI writes the report to stderr.
 
 ## Installation
 

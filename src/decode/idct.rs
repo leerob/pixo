@@ -7,200 +7,83 @@
 const CONST_BITS: i32 = 13;
 const PASS1_BITS: i32 = 2;
 
-/// Rounding constant for descaling in pass 1
-const ROUND_PASS1: i32 = 1 << (CONST_BITS - PASS1_BITS - 1);
-
-/// Rounding constant for final output
-const ROUND_OUTPUT: i32 = 1 << (CONST_BITS + PASS1_BITS + 3 - 1);
-
-#[inline(always)]
-fn fix_mul(a: i32, b: i32) -> i32 {
-    ((a as i64 * b as i64) >> CONST_BITS) as i32
-}
-
 /// Fixed-point constants for the IDCT (scaled by 2^13)
 /// These match libjpeg's jidctint.c
-const FIX_0_298631336: i32 = 2446; // FIX(0.298631336)
-const FIX_0_390180644: i32 = 3196; // FIX(0.390180644)
-const FIX_0_541196100: i32 = 4433; // FIX(0.541196100)
-const FIX_0_765366865: i32 = 6270; // FIX(0.765366865)
-const FIX_0_899976223: i32 = 7373; // FIX(0.899976223)
-const FIX_1_175875602: i32 = 9633; // FIX(1.175875602)
-const FIX_1_501321110: i32 = 12299; // FIX(1.501321110)
-const FIX_1_847759065: i32 = 15137; // FIX(1.847759065)
-const FIX_1_961570560: i32 = 16069; // FIX(1.961570560)
-const FIX_2_053119869: i32 = 16819; // FIX(2.053119869)
-const FIX_2_562915447: i32 = 20995; // FIX(2.562915447)
-const FIX_3_072711026: i32 = 25172; // FIX(3.072711026)
+const FIX_0_298631336: i64 = 2446; // FIX(0.298631336)
+const FIX_0_390180644: i64 = 3196; // FIX(0.390180644)
+const FIX_0_541196100: i64 = 4433; // FIX(0.541196100)
+const FIX_0_765366865: i64 = 6270; // FIX(0.765366865)
+const FIX_0_899976223: i64 = 7373; // FIX(0.899976223)
+const FIX_1_175875602: i64 = 9633; // FIX(1.175875602)
+const FIX_1_501321110: i64 = 12299; // FIX(1.501321110)
+const FIX_1_847759065: i64 = 15137; // FIX(1.847759065)
+const FIX_1_961570560: i64 = 16069; // FIX(1.961570560)
+const FIX_2_053119869: i64 = 16819; // FIX(2.053119869)
+const FIX_2_562915447: i64 = 20995; // FIX(2.562915447)
+const FIX_3_072711026: i64 = 25172; // FIX(3.072711026)
 
-/// Perform 2D inverse DCT on an 8x8 block using fixed-point (integer) algorithm.
-///
-/// This matches libjpeg's jidctint.c implementation.
-///
-/// # Arguments
-/// * `coeffs` - 64 dequantized DCT coefficients in row-major order
-///
-/// # Returns
-/// 64 pixel values in 0-255 range
+/// Both passes use the same scale for even and odd frequencies. Keep all
+/// fractional bits until the end of a pass. Wide intermediates also cover
+/// extreme coefficients without relying on wrapping arithmetic.
+#[inline]
+fn idct_pass([d0, d1, d2, d3, d4, d5, d6, d7]: [i64; 8]) -> [i64; 8] {
+    let sum = (d0 + d4) << CONST_BITS;
+    let diff = (d0 - d4) << CONST_BITS;
+    let rotation = (d2 + d6) * FIX_0_541196100;
+    let a = rotation + d2 * FIX_0_765366865;
+    let b = rotation - d6 * FIX_1_847759065;
+    let even = [sum + a, diff + b, diff - b, sum - a];
+
+    let common = (d7 + d3 + d5 + d1) * FIX_1_175875602;
+    let z1 = -(d7 + d1) * FIX_0_899976223;
+    let z2 = -(d5 + d3) * FIX_2_562915447;
+    let z3 = common - (d7 + d3) * FIX_1_961570560;
+    let z4 = common - (d5 + d1) * FIX_0_390180644;
+    let odd = [
+        d1 * FIX_1_501321110 + z1 + z4,
+        d3 * FIX_3_072711026 + z2 + z3,
+        d5 * FIX_2_053119869 + z2 + z4,
+        d7 * FIX_0_298631336 + z1 + z3,
+    ];
+    [
+        even[0] + odd[0],
+        even[1] + odd[1],
+        even[2] + odd[2],
+        even[3] + odd[3],
+        even[3] - odd[3],
+        even[2] - odd[2],
+        even[1] - odd[1],
+        even[0] - odd[0],
+    ]
+}
+
+/// Transform dequantized, row-major coefficients to an 8-bit sample block.
 pub fn idct_2d_integer(coeffs: &[i32; 64]) -> [u8; 64] {
-    let mut workspace = [0i32; 64];
-
-    // Pass 1: process columns from input, store into workspace
+    if coeffs[1..].iter().all(|&v| v == 0) {
+        return [(((i64::from(coeffs[0]) + 4) >> 3) + 128).clamp(0, 255) as u8; 64];
+    }
+    let mut rows = [[0i64; 8]; 8];
+    const SHIFT: i32 = CONST_BITS - PASS1_BITS;
     for col in 0..8 {
-        // Extract column
-        let d0 = coeffs[col];
-        let d1 = coeffs[col + 8];
-        let d2 = coeffs[col + 16];
-        let d3 = coeffs[col + 24];
-        let d4 = coeffs[col + 32];
-        let d5 = coeffs[col + 40];
-        let d6 = coeffs[col + 48];
-        let d7 = coeffs[col + 56];
-
-        // Even part
-        let tmp0 = d0 << CONST_BITS;
-        let tmp1 = d2 << CONST_BITS;
-        let tmp2 = d4 << CONST_BITS;
-        let tmp3 = d6 << CONST_BITS;
-
-        let tmp10 = tmp0 + tmp2;
-        let tmp11 = tmp0 - tmp2;
-
-        let z1 = fix_mul(tmp1 + tmp3, FIX_0_541196100);
-        let tmp12 = z1 - fix_mul(tmp3, FIX_1_847759065);
-        let tmp13 = z1 + fix_mul(tmp1, FIX_0_765366865);
-
-        let tmp0 = tmp10 + tmp13;
-        let tmp3 = tmp10 - tmp13;
-        let tmp1 = tmp11 + tmp12;
-        let tmp2 = tmp11 - tmp12;
-
-        // Odd part
-        let z1 = d1;
-        let z2 = d3;
-        let z3 = d5;
-        let z4 = d7;
-
-        let z5 = fix_mul(z1 + z3, FIX_1_175875602);
-
-        let tmp10 = fix_mul(z1, FIX_0_298631336);
-        let tmp11 = fix_mul(z2, FIX_2_053119869);
-        let tmp12 = fix_mul(z3, FIX_3_072711026);
-        let tmp13 = fix_mul(z4, FIX_1_501321110);
-
-        let z1 = fix_mul(z1 + z4, -FIX_0_899976223);
-        let z2 = fix_mul(z2 + z3, -FIX_2_562915447);
-        let z3 = fix_mul(z3 + z4, -FIX_1_961570560);
-        let z4 = fix_mul(d1 + d3, -FIX_0_390180644);
-
-        let z3 = z3 + z5;
-        let z4 = z4 + z5;
-
-        let tmp10 = tmp10 + z1 + z3;
-        let tmp11 = tmp11 + z2 + z4;
-        let tmp12 = tmp12 + z2 + z3;
-        let tmp13 = tmp13 + z1 + z4;
-
-        // Final output stage: descale and store to workspace
-        workspace[col] = (tmp0 + tmp13 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 56] = (tmp0 - tmp13 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 8] = (tmp1 + tmp12 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 48] = (tmp1 - tmp12 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 16] = (tmp2 + tmp11 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 40] = (tmp2 - tmp11 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 24] = (tmp3 + tmp10 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
-        workspace[col + 32] = (tmp3 - tmp10 + ROUND_PASS1) >> (CONST_BITS - PASS1_BITS);
+        let input = std::array::from_fn(|y| i64::from(coeffs[8 * y + col]));
+        let transformed = idct_pass(input);
+        for y in 0..8 {
+            rows[y][col] = (transformed[y] + (1 << (SHIFT - 1))) >> SHIFT;
+        }
     }
-
-    // Pass 2: process rows from workspace, produce output
-    let mut output = [0u8; 64];
-
-    for row in 0..8 {
-        let row_offset = row * 8;
-
-        let d0 = workspace[row_offset];
-        let d1 = workspace[row_offset + 1];
-        let d2 = workspace[row_offset + 2];
-        let d3 = workspace[row_offset + 3];
-        let d4 = workspace[row_offset + 4];
-        let d5 = workspace[row_offset + 5];
-        let d6 = workspace[row_offset + 6];
-        let d7 = workspace[row_offset + 7];
-
-        // Even part
-        let tmp0 = (d0) << CONST_BITS;
-        let tmp1 = (d2) << CONST_BITS;
-        let tmp2 = (d4) << CONST_BITS;
-        let tmp3 = (d6) << CONST_BITS;
-
-        let tmp10 = tmp0 + tmp2;
-        let tmp11 = tmp0 - tmp2;
-
-        let z1 = fix_mul(tmp1 + tmp3, FIX_0_541196100);
-        let tmp12 = z1 - fix_mul(tmp3, FIX_1_847759065);
-        let tmp13 = z1 + fix_mul(tmp1, FIX_0_765366865);
-
-        let tmp0 = tmp10 + tmp13;
-        let tmp3 = tmp10 - tmp13;
-        let tmp1 = tmp11 + tmp12;
-        let tmp2 = tmp11 - tmp12;
-
-        // Odd part
-        let z1 = d1;
-        let z2 = d3;
-        let z3 = d5;
-        let z4 = d7;
-
-        let z5 = fix_mul(z1 + z3, FIX_1_175875602);
-
-        let tmp10 = fix_mul(z1, FIX_0_298631336);
-        let tmp11 = fix_mul(z2, FIX_2_053119869);
-        let tmp12 = fix_mul(z3, FIX_3_072711026);
-        let tmp13 = fix_mul(z4, FIX_1_501321110);
-
-        let z1 = fix_mul(z1 + z4, -FIX_0_899976223);
-        let z2 = fix_mul(z2 + z3, -FIX_2_562915447);
-        let z3 = fix_mul(z3 + z4, -FIX_1_961570560);
-        let z4 = fix_mul(d1 + d3, -FIX_0_390180644);
-
-        let z3 = z3 + z5;
-        let z4 = z4 + z5;
-
-        let tmp10 = tmp10 + z1 + z3;
-        let tmp11 = tmp11 + z2 + z4;
-        let tmp12 = tmp12 + z2 + z3;
-        let tmp13 = tmp13 + z1 + z4;
-
-        // Final output stage: descale, add DC offset (128), clamp to 0-255
-        let out0 = descale_and_clamp(tmp0 + tmp13);
-        let out7 = descale_and_clamp(tmp0 - tmp13);
-        let out1 = descale_and_clamp(tmp1 + tmp12);
-        let out6 = descale_and_clamp(tmp1 - tmp12);
-        let out2 = descale_and_clamp(tmp2 + tmp11);
-        let out5 = descale_and_clamp(tmp2 - tmp11);
-        let out3 = descale_and_clamp(tmp3 + tmp10);
-        let out4 = descale_and_clamp(tmp3 - tmp10);
-
-        output[row_offset] = out0;
-        output[row_offset + 1] = out1;
-        output[row_offset + 2] = out2;
-        output[row_offset + 3] = out3;
-        output[row_offset + 4] = out4;
-        output[row_offset + 5] = out5;
-        output[row_offset + 6] = out6;
-        output[row_offset + 7] = out7;
+    let mut output = [0; 64];
+    for (row, bytes) in rows.into_iter().zip(output.as_chunks_mut::<8>().0) {
+        for (sample, byte) in idct_pass(row).into_iter().zip(bytes) {
+            *byte = descale_and_clamp(sample);
+        }
     }
-
     output
 }
 
-/// Descale a value from pass 2 and clamp to 0-255.
-#[inline(always)]
-fn descale_and_clamp(val: i32) -> u8 {
-    // Add DC offset (128), descale, and clamp
-    let scaled = (val + ROUND_OUTPUT) >> (CONST_BITS + PASS1_BITS + 3);
-    let with_dc = scaled + 128;
-    with_dc.clamp(0, 255) as u8
+fn descale_and_clamp(val: i64) -> u8 {
+    const SHIFT: i32 = CONST_BITS + PASS1_BITS + 3;
+    let scaled = (val + (1 << (SHIFT - 1))) >> SHIFT;
+    (scaled + 128).clamp(0, 255) as u8
 }
 
 /// Dequantize coefficients using a quantization table.
@@ -325,20 +208,32 @@ mod tests {
 
     #[test]
     fn test_descale_and_clamp_extremes() {
-        let output = descale_and_clamp(i32::MAX / 2);
+        let output = descale_and_clamp(i64::MAX / 2);
         assert_eq!(output, 255);
 
-        let output = descale_and_clamp(i32::MIN / 2);
+        let output = descale_and_clamp(i64::MIN / 2);
         assert_eq!(output, 0);
     }
 
     #[test]
-    fn test_fix_mul() {
-        let result = fix_mul(8192, 8192);
-        assert_eq!(result, 8192);
-
-        let result = fix_mul(0, 12345);
-        assert_eq!(result, 0);
+    fn odd_frequency_matches_cosine_basis() {
+        for frequency in 1..64 {
+            let mut coeffs = [0; 64];
+            coeffs[frequency] = 128;
+            let pixels = idct_2d_integer(&coeffs);
+            let basis = |x: usize, u: usize| {
+                if u == 0 {
+                    std::f64::consts::FRAC_1_SQRT_2
+                } else {
+                    (((2 * x + 1) * u) as f64 * std::f64::consts::PI / 16.).cos()
+                }
+            };
+            for (i, pixel) in pixels.into_iter().enumerate() {
+                let expected =
+                    128. + 32. * basis(i % 8, frequency % 8) * basis(i / 8, frequency / 8);
+                assert!((pixel as f64 - expected).abs() <= 1.);
+            }
+        }
     }
 
     #[test]

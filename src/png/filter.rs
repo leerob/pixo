@@ -70,7 +70,6 @@ pub fn apply_filters_with_row_bytes(
     options: &PngOptions,
 ) -> Vec<u8> {
     let filtered_row_size = row_bytes + 1; // +1 for filter type byte
-    let zero_row = vec![0u8; row_bytes];
 
     // Height-aware strategy tweaks.
     let mut strategy = options.filter_strategy;
@@ -112,6 +111,7 @@ pub fn apply_filters_with_row_bytes(
     }
 
     // Sequential path
+    let zero_row = vec![0u8; row_bytes];
     let height = height as usize;
     debug_assert_eq!(
         data.len(),
@@ -124,7 +124,8 @@ pub fn apply_filters_with_row_bytes(
     let mut prev_row: &[u8] = &zero_row;
     let mut adaptive_scratch = AdaptiveScratch::new(row_bytes);
     let mut last_filter: u8 = FILTER_PAETH; // default guess for sampled reuse
-                                            // Track last used filter to bias adaptive_fast toward recent winner.
+
+    // Track last used filter to bias adaptive_fast toward recent winner.
     let mut last_adaptive_filter: Option<u8> = None;
     let mut filter_counts = [0usize; 5];
 
@@ -133,6 +134,7 @@ pub fn apply_filters_with_row_bytes(
         let row = &data[row_start..row_start + row_bytes];
         match strategy {
             FilterStrategy::MinSum => {
+                let base = output.len();
                 minsum_filter(
                     row,
                     if y == 0 { &zero_row[..] } else { prev_row },
@@ -140,7 +142,7 @@ pub fn apply_filters_with_row_bytes(
                     &mut output,
                     &mut adaptive_scratch,
                 );
-                if let Some(&f) = output.last() {
+                if let Some(&f) = output.get(base) {
                     last_filter = f;
                 }
             }
@@ -585,24 +587,31 @@ fn apply_filters_parallel(
     output
         .par_chunks_mut(filtered_row_size)
         .enumerate()
-        .for_each(|(y, out_row)| {
-            let row_start = y * row_bytes;
-            let row = &data[row_start..row_start + row_bytes];
-            let prev = if y == 0 {
-                &zero_row[..]
-            } else {
-                &data[(y - 1) * row_bytes..y * row_bytes]
-            };
-            let mut scratch = AdaptiveScratch::new(row_bytes);
-            let mut row_buf = Vec::with_capacity(filtered_row_size);
-            filter_row(row, prev, bpp, strategy, &mut row_buf, &mut scratch);
-            debug_assert_eq!(
-                row_buf.len(),
-                filtered_row_size,
-                "filtered row size mismatch"
-            );
-            out_row.copy_from_slice(&row_buf);
-        });
+        .for_each_init(
+            || {
+                (
+                    AdaptiveScratch::new(row_bytes),
+                    Vec::with_capacity(filtered_row_size),
+                )
+            },
+            |(scratch, row_buf), (y, out_row)| {
+                let row_start = y * row_bytes;
+                let row = &data[row_start..row_start + row_bytes];
+                let prev = if y == 0 {
+                    &zero_row[..]
+                } else {
+                    &data[(y - 1) * row_bytes..y * row_bytes]
+                };
+                row_buf.clear();
+                filter_row(row, prev, bpp, strategy, row_buf, scratch);
+                debug_assert_eq!(
+                    row_buf.len(),
+                    filtered_row_size,
+                    "filtered row size mismatch"
+                );
+                out_row.copy_from_slice(row_buf);
+            },
+        );
 
     output
 }

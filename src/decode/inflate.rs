@@ -48,174 +48,90 @@ struct HuffmanTable {
     /// Entry format: low 12 bits = symbol, bits 12-15 = code length.
     /// If length > LOOKUP_BITS, use slow path.
     lookup: Vec<u16>,
-    /// Code lengths for each symbol (for building and slow path).
-    lengths: Vec<u8>,
-    /// Maximum code length in this table.
+    // Codes of a given length form a contiguous range in symbol order.
+    first: [u16; 16],
+    count: [u16; 16],
+    offset: [u16; 16],
+    symbols: Vec<u16>,
     max_len: u8,
 }
 
 impl HuffmanTable {
-    /// Build a Huffman table from code lengths.
     fn from_lengths(lengths: &[u8]) -> Result<Self> {
-        let max_len = *lengths.iter().max().unwrap_or(&0);
-        if max_len > MAX_BITS {
-            return Err(Error::InvalidDecode("code length too large".into()));
-        }
-        if max_len == 0 {
-            // All zeros - empty table
-            return Ok(Self {
-                lookup: vec![0; 1 << LOOKUP_BITS],
-                lengths: lengths.to_vec(),
-                max_len: 0,
-            });
-        }
-
-        // Count codes of each length
-        let mut bl_count = [0u32; 16];
+        let mut table = Self {
+            lookup: vec![0; 1 << LOOKUP_BITS],
+            first: [0; 16],
+            count: [0; 16],
+            offset: [0; 16],
+            symbols: vec![0; lengths.len()],
+            max_len: 0,
+        };
         for &len in lengths {
-            if len > 0 {
-                bl_count[len as usize] += 1;
+            if len > MAX_BITS {
+                return Err(Error::InvalidDecode("code length too large".into()));
+            }
+            if len != 0 {
+                table.count[len as usize] += 1;
+                table.max_len = table.max_len.max(len);
             }
         }
 
-        // Find the starting code for each length
-        let mut next_code = [0u32; 16];
-        let mut code = 0u32;
-        for bits in 1..=MAX_BITS {
-            code = (code + bl_count[bits as usize - 1]) << 1;
-            next_code[bits as usize] = code;
-        }
-
-        // Assign codes to symbols
-        let mut codes = vec![0u32; lengths.len()];
-        for (symbol, &len) in lengths.iter().enumerate() {
-            if len > 0 {
-                codes[symbol] = next_code[len as usize];
-                next_code[len as usize] += 1;
+        for n in 1..=table.max_len as usize {
+            table.offset[n] = table.offset[n - 1] + table.count[n - 1];
+            table.first[n] = (table.first[n - 1] + table.count[n - 1]) << 1;
+            if table.first[n] + table.count[n] > 1 << n {
+                return Err(Error::InvalidDecode("oversubscribed Huffman tree".into()));
             }
         }
-
-        // Build lookup table
-        let mut lookup = vec![0u16; 1 << LOOKUP_BITS];
-
-        for (symbol, &len) in lengths.iter().enumerate() {
-            if len == 0 || len > LOOKUP_BITS {
+        let max = table.max_len as usize;
+        // Empty distance alphabets and one-bit singletons are special cases.
+        if max > 1 && table.first[max] + table.count[max] != 1 << max {
+            return Err(Error::InvalidDecode("incomplete Huffman tree".into()));
+        }
+        let mut next = table.first;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len == 0 {
                 continue;
             }
-
-            // Reverse the code for LSB-first reading
-            let code = codes[symbol];
-            let reversed = reverse_bits(code as u16, len);
-
-            // Fill all entries that have this code as prefix
-            let fill_count = 1 << (LOOKUP_BITS - len);
-            for i in 0..fill_count {
-                let index = reversed as usize | (i << len);
-                // Pack symbol and length: symbol in low 12 bits, length in high 4 bits
-                lookup[index] = (symbol as u16) | ((len as u16) << 12);
+            let n = len as usize;
+            let code = next[n];
+            next[n] += 1;
+            let index = table.offset[n] + (code - table.first[n]);
+            table.symbols[index as usize] = sym as u16;
+            if len <= LOOKUP_BITS {
+                let start = reverse_bits(code, len) as usize;
+                for i in (start..table.lookup.len()).step_by(1 << len) {
+                    table.lookup[i] = sym as u16 | ((len as u16) << 12);
+                }
             }
         }
-
-        // Mark entries for codes longer than LOOKUP_BITS
-        // (These use slow path, marked with length = 0)
-
-        Ok(Self {
-            lookup,
-            lengths: lengths.to_vec(),
-            max_len,
-        })
+        Ok(table)
     }
 
-    /// Decode a symbol using the Huffman table.
+    #[inline]
     fn decode(&self, reader: &mut BitReader) -> Result<u16> {
-        if self.max_len == 0 {
-            return Err(Error::InvalidDecode("empty Huffman table".into()));
-        }
-
-        // Try to peek LOOKUP_BITS bits for fast path.
-        // If we're near end of stream, we may have fewer bits available.
         let (peek, available) = reader.try_peek_bits(LOOKUP_BITS)?;
-
-        if available >= LOOKUP_BITS {
-            // Fast path: full lookup table available
-            let entry = self.lookup[peek as usize];
-            let len = (entry >> 12) as u8;
-
-            if len > 0 && len <= LOOKUP_BITS {
-                reader.consume(len);
-                return Ok(entry & 0xFFF);
-            }
-
-            // Code is longer than LOOKUP_BITS, use slow path
-            return self.decode_slow(reader);
+        let entry = self.lookup[peek as usize];
+        let len = (entry >> 12) as u8;
+        if len != 0 && len <= available {
+            reader.consume(len);
+            return Ok(entry & 0xfff);
         }
-
-        // Near end of stream: fewer than LOOKUP_BITS bits available.
-        // Check if any short code matches the available bits.
-        if available > 0 {
-            let entry = self.lookup[peek as usize];
-            let len = (entry >> 12) as u8;
-
-            if len > 0 && len <= available {
-                reader.consume(len);
-                return Ok(entry & 0xFFF);
+        // The first nine bits already ruled out all short codes. Only
+        // inspect the remaining canonical ranges, without rebuilding codes.
+        let (bits, available) = reader.try_peek_bits(self.max_len)?;
+        let code = (bits as u16).reverse_bits();
+        for n in LOOKUP_BITS + 1..=available {
+            let i = n as usize;
+            let delta = (code >> (16 - n)).wrapping_sub(self.first[i]);
+            if delta < self.count[i] {
+                reader.consume(n);
+                return Ok(self.symbols[(self.offset[i] + delta) as usize]);
             }
         }
-
-        // Fall back to slow path for remaining bits
-        self.decode_slow(reader)
-    }
-
-    /// Slow path for codes longer than LOOKUP_BITS.
-    fn decode_slow(&self, reader: &mut BitReader) -> Result<u16> {
-        let mut code = 0u32;
-        for len in 1..=self.max_len {
-            code = (code << 1) | reader.read_bits(1)?;
-            // Check if this code matches any symbol
-            for (symbol, &sym_len) in self.lengths.iter().enumerate() {
-                if sym_len == len {
-                    // Compare against the expected code for this symbol
-                    let expected = self.code_for_symbol(symbol);
-                    if code == expected {
-                        return Ok(symbol as u16);
-                    }
-                }
-            }
-        }
-        Err(Error::InvalidDecode("invalid Huffman code".into()))
-    }
-
-    /// Get the code for a symbol (used in slow path).
-    fn code_for_symbol(&self, symbol: usize) -> u32 {
-        let len = self.lengths[symbol];
-        if len == 0 {
-            return u32::MAX;
-        }
-
-        // Recompute the code (could cache this)
-        let mut bl_count = [0u32; 16];
-        for &l in &self.lengths {
-            if l > 0 {
-                bl_count[l as usize] += 1;
-            }
-        }
-
-        let mut next_code = [0u32; 16];
-        let mut code = 0u32;
-        for bits in 1..=MAX_BITS {
-            code = (code + bl_count[bits as usize - 1]) << 1;
-            next_code[bits as usize] = code;
-        }
-
-        for (sym, &l) in self.lengths.iter().enumerate() {
-            if l > 0 {
-                if sym == symbol {
-                    return next_code[l as usize];
-                }
-                next_code[l as usize] += 1;
-            }
-        }
-        u32::MAX
+        Err(Error::InvalidDecode(
+            "invalid or truncated Huffman code".into(),
+        ))
     }
 }
 
@@ -261,19 +177,20 @@ fn fixed_distance_table() -> Result<HuffmanTable> {
 /// Inflate a raw DEFLATE stream with optional expected output size.
 ///
 /// When `expected_size` is provided, the output buffer is pre-allocated
-/// to the exact size for better memory efficiency.
+/// with a bounded initial capacity and checked on every write.
 fn inflate_with_size(data: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
     let mut reader = BitReader::new(data);
-    let mut output = Vec::with_capacity(expected_size.unwrap_or(data.len() * 4));
+    let limit = expected_size.unwrap_or(isize::MAX as usize);
+    let mut output = Vec::with_capacity(limit.min(data.len().saturating_mul(4)).min(1 << 20));
 
     loop {
         let bfinal = reader.read_bits(1)?;
         let btype = reader.read_bits(2)?;
 
         match btype {
-            0 => inflate_stored(&mut reader, &mut output)?,
-            1 => inflate_fixed(&mut reader, &mut output)?,
-            2 => inflate_dynamic(&mut reader, &mut output)?,
+            0 => inflate_stored(&mut reader, &mut output, limit)?,
+            1 => inflate_fixed(&mut reader, &mut output, limit)?,
+            2 => inflate_dynamic(&mut reader, &mut output, limit)?,
             3 => return Err(Error::InvalidDecode("reserved block type".into())),
             _ => unreachable!(),
         }
@@ -283,13 +200,16 @@ fn inflate_with_size(data: &[u8], expected_size: Option<usize>) -> Result<Vec<u8
         }
     }
 
+    if reader.remaining_bytes() != 0 {
+        return Err(Error::InvalidDecode("trailing DEFLATE data".into()));
+    }
     Ok(output)
 }
 
 /// Inflate a zlib-wrapped stream with optional expected output size.
 ///
 /// When `expected_size` is provided:
-/// - Output buffer is pre-allocated to the exact size
+/// - Output is bounded during inflation
 /// - Final size is validated against the expected size
 pub fn inflate_zlib_with_size(data: &[u8], expected_size: Option<usize>) -> Result<Vec<u8>> {
     if data.len() < 6 {
@@ -301,7 +221,7 @@ pub fn inflate_zlib_with_size(data: &[u8], expected_size: Option<usize>) -> Resu
     let flg = data[1];
 
     // Check compression method (must be 8 = deflate)
-    if cmf & 0x0F != 8 {
+    if cmf & 0x0F != 8 || cmf >> 4 > 7 {
         return Err(Error::InvalidDecode(
             "invalid zlib compression method".into(),
         ));
@@ -351,8 +271,18 @@ pub fn inflate_zlib_with_size(data: &[u8], expected_size: Option<usize>) -> Resu
     Ok(output)
 }
 
+#[inline]
+fn check_space(used: usize, additional: usize, limit: usize) -> Result<()> {
+    if additional > limit - used {
+        return Err(Error::InvalidDecode(
+            "decompressed size exceeds limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Inflate a stored (uncompressed) block.
-fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
+fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>, limit: usize) -> Result<()> {
     // Align to byte boundary
     reader.align_to_byte();
 
@@ -369,6 +299,7 @@ fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
 
     // Read raw bytes
     let start = output.len();
+    check_space(start, len as usize, limit)?;
     output.resize(start + len as usize, 0);
     reader.read_bytes(&mut output[start..])?;
 
@@ -376,19 +307,25 @@ fn inflate_stored(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
 }
 
 /// Inflate a block with fixed Huffman codes.
-fn inflate_fixed(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
-    let lit_table = fixed_literal_table()?;
-    let dist_table = fixed_distance_table()?;
-    inflate_block(reader, output, &lit_table, &dist_table)
+fn inflate_fixed(reader: &mut BitReader, output: &mut Vec<u8>, limit: usize) -> Result<()> {
+    use std::sync::LazyLock;
+    static LITERALS: LazyLock<HuffmanTable> =
+        LazyLock::new(|| fixed_literal_table().expect("valid RFC 1951 literal codes"));
+    static DISTANCES: LazyLock<HuffmanTable> =
+        LazyLock::new(|| fixed_distance_table().expect("valid RFC 1951 distance codes"));
+    inflate_block(reader, output, &LITERALS, &DISTANCES, limit)
 }
 
 /// Inflate a block with dynamic Huffman codes.
-fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
+fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>, limit: usize) -> Result<()> {
     // Read code counts
     let hlit = reader.read_bits(5)? as usize + 257; // 257-286
     let hdist = reader.read_bits(5)? as usize + 1; // 1-32
     let hclen = reader.read_bits(4)? as usize + 4; // 4-19
 
+    if hlit > 286 {
+        return Err(Error::InvalidDecode("invalid literal count".into()));
+    }
     // Read code length code lengths
     let mut cl_lengths = [0u8; 19];
     for i in 0..hclen {
@@ -450,11 +387,14 @@ fn inflate_dynamic(reader: &mut BitReader, output: &mut Vec<u8>) -> Result<()> {
         }
     }
 
+    if lengths[256] == 0 {
+        return Err(Error::InvalidDecode("missing end-of-block code".into()));
+    }
     // Build literal/length and distance tables
     let lit_table = HuffmanTable::from_lengths(&lengths[..hlit])?;
     let dist_table = HuffmanTable::from_lengths(&lengths[hlit..])?;
 
-    inflate_block(reader, output, &lit_table, &dist_table)
+    inflate_block(reader, output, &lit_table, &dist_table, limit)
 }
 
 /// Inflate a block using the given Huffman tables.
@@ -463,6 +403,7 @@ fn inflate_block(
     output: &mut Vec<u8>,
     lit_table: &HuffmanTable,
     dist_table: &HuffmanTable,
+    limit: usize,
 ) -> Result<()> {
     loop {
         let symbol = lit_table.decode(reader)?;
@@ -470,6 +411,7 @@ fn inflate_block(
         match symbol {
             0..=255 => {
                 // Literal byte
+                check_space(output.len(), 1, limit)?;
                 output.push(symbol as u8);
             }
             256 => {
@@ -494,11 +436,18 @@ fn inflate_block(
                     return Err(Error::InvalidDecode("distance too far back".into()));
                 }
 
-                // Copy from output buffer (may overlap)
+                check_space(output.len(), length, limit)?;
                 let start = output.len() - distance;
-                for i in 0..length {
-                    let byte = output[start + (i % distance)];
-                    output.push(byte);
+                if distance == 1 {
+                    output.resize(output.len() + length, output[start]);
+                } else {
+                    // Overlapping matches repeat the prefix just produced.
+                    let mut left = length;
+                    while left > 0 {
+                        let n = left.min(output.len() - start);
+                        output.extend_from_within(start..start + n);
+                        left -= n;
+                    }
                 }
             }
             _ => {
@@ -587,8 +536,8 @@ mod tests {
         let dist = fixed_distance_table().unwrap();
 
         // Verify table sizes
-        assert_eq!(lit.lengths.len(), 288);
-        assert_eq!(dist.lengths.len(), 32);
+        assert_eq!(lit.symbols.len(), 288);
+        assert_eq!(dist.symbols.len(), 32);
     }
 
     #[test]
@@ -610,7 +559,7 @@ mod tests {
         let table = HuffmanTable::from_lengths(&lengths).unwrap();
 
         assert_eq!(table.max_len, 1);
-        assert_eq!(table.lengths, lengths);
+        assert_eq!(table.symbols, [0, 1]);
     }
 
     #[test]
@@ -764,7 +713,7 @@ mod tests {
         let lengths = vec![3, 3, 3, 3, 3, 2, 4, 4];
         let table = HuffmanTable::from_lengths(&lengths).unwrap();
         assert_eq!(table.max_len, 4);
-        assert_eq!(table.lengths.len(), 8);
+        assert_eq!(table.symbols.len(), 8);
     }
 
     #[test]
@@ -813,5 +762,16 @@ mod tests {
         let compressed = deflate_zlib(&original, 6);
         let decompressed = inflate_zlib_with_size(&compressed, None).unwrap();
         assert_eq!(decompressed, original);
+    }
+
+    #[test]
+    fn reject_invalid_tables_and_output_overruns() {
+        assert!(HuffmanTable::from_lengths(&[1, 1, 1]).is_err());
+        assert!(HuffmanTable::from_lengths(&[16]).is_err());
+        for level in [0, 1, 9] {
+            let bytes = crate::compress::deflate_zlib(&[9; 4096], level);
+            assert!(inflate_zlib_with_size(&bytes, Some(4095)).is_err());
+            assert!(inflate_zlib_with_size(&bytes, Some(4096)).is_ok());
+        }
     }
 }

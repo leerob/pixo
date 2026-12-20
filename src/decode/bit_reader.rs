@@ -53,7 +53,15 @@ impl<'a> BitReader<'a> {
     #[inline]
     pub fn try_peek_bits(&mut self, n: u8) -> Result<(u32, u8)> {
         debug_assert!(n <= 32);
-        // Try to load as many bits as possible
+        // A single unaligned word refill fits whenever n <= 32 and we
+        // need more bits. Near EOF only consume bytes that actually exist.
+        if self.bits_in_buf < n {
+            if let Some(word) = self.data[self.pos..].first_chunk::<4>() {
+                self.bit_buf |= u64::from(u32::from_le_bytes(*word)) << self.bits_in_buf;
+                self.pos += 4;
+                self.bits_in_buf += 32;
+            }
+        }
         while self.bits_in_buf < n && self.pos < self.data.len() {
             self.bit_buf |= (self.data[self.pos] as u64) << self.bits_in_buf;
             self.pos += 1;
@@ -173,16 +181,6 @@ impl<'a> MsbBitReader<'a> {
             if next == 0x00 {
                 // Stuffed byte, consume the 0x00
                 self.pos += 1;
-            } else if (0xD0..=0xD7).contains(&next) {
-                // Restart marker (RST0-RST7) - skip it entirely and continue.
-                // These markers reset the DC predictor but contain no data.
-                // IMPORTANT: Clear the bit buffer because the bitstream is padded
-                // with 1-bits to byte boundary before restart markers, and decoding
-                // resumes byte-aligned after the marker.
-                self.pos += 1;
-                self.bit_buf = 0;
-                self.bits_in_buf = 0;
-                return self.next_byte();
             } else {
                 // Other marker - indicates end of entropy-coded data
                 // Back up so caller can see the marker
@@ -191,6 +189,24 @@ impl<'a> MsbBitReader<'a> {
             }
         }
         Ok(byte)
+    }
+
+    /// A lookahead must never consume the next interval's marker. Only
+    /// discard padding when the caller reaches an actual MCU boundary.
+    pub fn marker(&mut self, expected: u8) -> Result<()> {
+        if self.bits_in_buf >= 8 || self.data.get(self.pos) != Some(&0xff) {
+            return Err(Error::InvalidDecode("missing JPEG marker".into()));
+        }
+        while self.data.get(self.pos) == Some(&0xff) {
+            self.pos += 1;
+        }
+        if self.data.get(self.pos) != Some(&expected) {
+            return Err(Error::InvalidDecode("unexpected JPEG marker".into()));
+        }
+        self.pos += 1;
+        self.bits_in_buf = 0;
+        self.bit_buf = 0;
+        Ok(())
     }
 
     /// Ensure at least `n` bits are available in the buffer.
@@ -458,8 +474,10 @@ mod tests {
 
         assert_eq!(reader.read_bits(4).unwrap(), 0b1010);
 
-        let next_byte = reader.read_bits(8).unwrap();
-        assert_eq!(next_byte, 0xCD);
+        assert!(reader.peek_bits(8).is_err());
+        assert_eq!(reader.peek_bits(4).unwrap(), 0xB);
+        reader.marker(0xD0).unwrap();
+        assert_eq!(reader.read_bits(8).unwrap(), 0xCD);
     }
 
     #[test]
@@ -468,7 +486,7 @@ mod tests {
         let mut reader = MsbBitReader::new(&data);
 
         assert_eq!(reader.read_bits(16).unwrap(), 0x1234);
-
+        reader.marker(0xD1).unwrap();
         assert_eq!(reader.read_bits(8).unwrap(), 0xAB);
     }
 }

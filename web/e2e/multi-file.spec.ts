@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import JSZip from 'jszip';
 import { test, expect, FIXTURES } from './fixtures';
 
 test.describe('Multi-File Handling', () => {
@@ -85,6 +87,18 @@ test.describe('Multi-File Handling', () => {
 		await page.getByTestId('download-button').click();
 		const download = await downloadPromise;
 		expect(download.suggestedFilename()).toBe('compressed-images.zip');
+	});
+
+	test('keeps both files when ZIP entry names collide', async ({ page, waitForWasm }) => {
+		await page.goto('/');
+		await waitForWasm();
+		const buffer = await readFile(FIXTURES.JPEG);
+		const uploads = ['Photo.jpg', 'photo.jpg'].map(name => ({ name, mimeType: 'image/jpeg', buffer }));
+		await page.getByTestId('file-input').setInputFiles(uploads);
+		const download = page.waitForEvent('download');
+		await page.getByTestId('download-button').filter({ hasText: 'Download All' }).click();
+		const zip = await JSZip.loadAsync(await readFile(await (await download).path()), { checkCRC32: true });
+		expect(Object.keys(zip.files).sort()).toEqual(['Photo-compressed.jpg', 'photo-compressed-2.jpg']);
 	});
 
 	test('should clear all files', async ({ page, waitForWasm }) => {
