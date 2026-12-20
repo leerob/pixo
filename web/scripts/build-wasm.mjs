@@ -9,7 +9,7 @@ const __dirname = dirname(__filename);
 
 const workspaceRoot = join(__dirname, '..', '..');
 const outDir = join(__dirname, '..', 'src', 'lib', 'pixo-wasm');
-const wasmPath = join(workspaceRoot, 'target', 'wasm32-unknown-unknown', 'release', 'pixo.wasm');
+const wasmPath = join(workspaceRoot, 'target', 'wasm32-unknown-unknown', 'wasm-release', 'pixo.wasm');
 
 function formatError(message) {
 	console.error(`\n[wasm:build] ${message}`);
@@ -106,7 +106,7 @@ try {
 			'build',
 			'--target',
 			'wasm32-unknown-unknown',
-			'--release',
+			'--profile', 'wasm-release', '--lib', '--locked',
 			'--no-default-features',
 			'--features',
 			'wasm,simd',

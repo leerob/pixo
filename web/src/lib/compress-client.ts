@@ -1,119 +1,75 @@
-import type { CompressOptions, CompressResult, ResizeOptions } from "./wasm";
+import type { CompressOptions, ResizeOptions } from "./wasm";
 
-let worker: Worker | null = null;
-let messageId = 0;
-const pendingRequests = new Map<
-  string,
-  {
-    resolve: (value: any) => void;
-    reject: (error: Error) => void;
-    timeout: ReturnType<typeof setTimeout>;
-  }
->();
+export type Work =
+  | { type: "init" }
+  | { type: "compress"; image: ImageData; options: CompressOptions; resize?: ResizeOptions };
 
-const REQUEST_TIMEOUT = 120000; // 2 minutes max per operation
+export type Output = {
+  blob: Blob;
+  elapsedMs: number;
+  width: number;
+  height: number;
+};
 
-function getWorker(): Worker {
-  if (!worker) {
-    worker = new Worker(new URL("./compress.worker.ts", import.meta.url), {
+let worker: Worker | undefined;
+let queue = Promise.resolve();
+
+// Keep queued requests as references. Only clone the active image, and start
+// the timeout when dispatching, so large batches don't time out in the queue.
+function dispatch(work: Work, signal?: AbortSignal): Promise<Output | undefined> {
+  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
+    const current = worker ??= new Worker(new URL("./compress.worker.ts", import.meta.url), {
       type: "module",
     });
-    worker.onmessage = (e: MessageEvent) => {
-      const { id, success, result, error } = e.data;
-      const pending = pendingRequests.get(id);
-      if (pending) {
-        clearTimeout(pending.timeout);
-        pendingRequests.delete(id);
-        if (success) {
-          if (result.data instanceof ArrayBuffer) {
-            const expectedSize = result.width * result.height * 4;
-            if (result.data.byteLength !== expectedSize) {
-              pending.reject(
-                new Error(
-                  `Invalid buffer size: expected ${expectedSize}, got ${result.data.byteLength}`,
-                ),
-              );
-              return;
-            }
-            const reconstructed = new ImageData(
-              new Uint8ClampedArray(result.data),
-              result.width,
-              result.height,
-            );
-            pending.resolve(reconstructed);
-          } else {
-            pending.resolve(result);
-          }
-        } else {
-          pending.reject(new Error(error));
-        }
-      }
+    const timer = setTimeout(() => fail(new Error("Compression timed out")), 120000);
+    const cancel = () => fail(new DOMException("Cancelled", "AbortError"));
+
+    function cleanup() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", cancel);
+      current.onmessage = current.onerror = current.onmessageerror = null;
+    }
+    function fail(error: unknown) {
+      cleanup();
+      // Synchronous WASM cannot receive cancellation messages until it returns.
+      current.terminate();
+      worker = undefined;
+      reject(error);
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
+    current.onerror = () => fail(new Error("Image worker crashed"));
+    current.onmessageerror = () => fail(new Error("Invalid worker response"));
+    current.onmessage = ({ data }) => {
+      if (data.error) return fail(new Error(data.error));
+      cleanup();
+      resolve(data.result);
     };
-    worker.onerror = (err) => {
-      console.error("Worker error:", err);
-      pendingRequests.forEach(({ reject, timeout }) => {
-        clearTimeout(timeout);
-        reject(new Error("Worker crashed"));
-      });
-      pendingRequests.clear();
-      worker = null;
-    };
-  }
-  return worker;
+    try {
+      current.postMessage(work);
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+function enqueue(work: Work, signal?: AbortSignal) {
+  const result = queue.then(() => dispatch(work, signal));
+  queue = result.then(() => {}, () => {});
+  return result;
+}
+
+export function initWorker() {
+  return enqueue({ type: "init" });
 }
 
 export async function compressImage(
-  imageData: ImageData,
+  image: ImageData,
   options: CompressOptions,
-): Promise<CompressResult> {
-  return new Promise((resolve, reject) => {
-    const id = `compress-${++messageId}`;
-    const timeout = setTimeout(() => {
-      pendingRequests.delete(id);
-      getWorker().postMessage({ id, type: "cancel" });
-      reject(new Error("Compression timeout"));
-    }, REQUEST_TIMEOUT);
-
-    pendingRequests.set(id, { resolve, reject, timeout });
-    const buffer = imageData.data.buffer.slice(0);
-    getWorker().postMessage(
-      {
-        id,
-        type: "compress",
-        width: imageData.width,
-        height: imageData.height,
-        data: buffer,
-        options,
-      },
-      { transfer: [buffer] },
-    );
-  });
-}
-
-export async function resizeImage(
-  imageData: ImageData,
-  options: ResizeOptions,
-): Promise<ImageData> {
-  return new Promise((resolve, reject) => {
-    const id = `resize-${++messageId}`;
-    const timeout = setTimeout(() => {
-      pendingRequests.delete(id);
-      getWorker().postMessage({ id, type: "cancel" });
-      reject(new Error("Resize timeout"));
-    }, REQUEST_TIMEOUT);
-
-    pendingRequests.set(id, { resolve, reject, timeout });
-    const buffer = imageData.data.buffer.slice(0);
-    getWorker().postMessage(
-      {
-        id,
-        type: "resize",
-        width: imageData.width,
-        height: imageData.height,
-        data: buffer,
-        options,
-      },
-      { transfer: [buffer] },
-    );
-  });
+  resize: ResizeOptions | undefined,
+  signal: AbortSignal,
+): Promise<Output> {
+  const result = await enqueue({ type: "compress", image, options, resize }, signal);
+  if (!result) throw new Error("Missing compression result");
+  return result;
 }

@@ -37,7 +37,6 @@ pub struct JpegImage {
 /// Frame component information.
 #[derive(Debug, Clone, Default)]
 struct Component {
-    #[allow(dead_code)]
     id: u8,
     h_sampling: u8,
     v_sampling: u8,
@@ -213,7 +212,11 @@ impl<'a> JpegDecoder<'a> {
 
     fn decode(mut self) -> Result<JpegImage> {
         // Verify SOI marker
-        if self.data.len() < 2 || self.data[0] != 0xFF || self.data[1] != SOI {
+        if self.data.len() > super::MAX_INPUT_BYTES
+            || self.data.len() < 2
+            || self.data[0] != 0xFF
+            || self.data[1] != SOI
+        {
             return Err(Error::InvalidDecode("not a JPEG file".into()));
         }
         self.pos = 2;
@@ -223,17 +226,17 @@ impl<'a> JpegDecoder<'a> {
             let (marker, segment) = self.read_marker()?;
 
             match marker {
-                SOF0 => self.parse_sof0(&segment)?,
+                SOF0 => self.parse_sof0(segment)?,
                 SOF2 => {
                     return Err(Error::UnsupportedDecode(
                         "progressive JPEG not supported".into(),
                     ))
                 }
-                DHT => self.parse_dht(&segment)?,
-                DQT => self.parse_dqt(&segment)?,
-                DRI => self.parse_dri(&segment)?,
+                DHT => self.parse_dht(segment)?,
+                DQT => self.parse_dqt(segment)?,
+                DRI => self.parse_dri(segment)?,
                 SOS => {
-                    self.parse_sos(&segment)?;
+                    self.parse_sos(segment)?;
                     let image = self.decode_scan()?;
                     return Ok(image);
                 }
@@ -250,7 +253,7 @@ impl<'a> JpegDecoder<'a> {
         Err(Error::InvalidDecode("no image data found".into()))
     }
 
-    fn read_marker(&mut self) -> Result<(u8, Vec<u8>)> {
+    fn read_marker(&mut self) -> Result<(u8, &'a [u8])> {
         // Find marker
         while self.pos < self.data.len() && self.data[self.pos] != 0xFF {
             self.pos += 1;
@@ -270,7 +273,7 @@ impl<'a> JpegDecoder<'a> {
 
         // Markers without payload
         match marker {
-            SOI | EOI | RST0..=0xD7 => return Ok((marker, Vec::new())),
+            SOI | EOI | RST0..=0xD7 => return Ok((marker, &[])),
             _ => {}
         }
 
@@ -285,7 +288,7 @@ impl<'a> JpegDecoder<'a> {
             return Err(Error::InvalidDecode("invalid marker length".into()));
         }
 
-        let segment = self.data[self.pos..self.pos + length - 2].to_vec();
+        let segment = &self.data[self.pos..self.pos + length - 2];
         self.pos += length - 2;
 
         Ok((marker, segment))
@@ -306,6 +309,10 @@ impl<'a> JpegDecoder<'a> {
         self.height = u16::from_be_bytes([segment[1], segment[2]]) as u32;
         self.width = u16::from_be_bytes([segment[3], segment[4]]) as u32;
 
+        super::validate_dimensions(self.width, self.height)?;
+        if !self.components.is_empty() {
+            return Err(Error::InvalidDecode("duplicate JPEG frame".into()));
+        }
         let num_components = segment[5] as usize;
         if num_components != 1 && num_components != 3 {
             return Err(Error::UnsupportedDecode(format!(
@@ -313,7 +320,7 @@ impl<'a> JpegDecoder<'a> {
             )));
         }
 
-        if segment.len() < 6 + num_components * 3 {
+        if segment.len() != 6 + num_components * 3 {
             return Err(Error::InvalidDecode("truncated SOF0 components".into()));
         }
 
@@ -326,7 +333,10 @@ impl<'a> JpegDecoder<'a> {
             let v_sampling = sampling & 0x0F;
 
             // Validate sampling factors (0 is invalid, would cause division by zero)
-            if h_sampling == 0 || v_sampling == 0 {
+            if !(1..=4).contains(&h_sampling)
+                || !(1..=4).contains(&v_sampling)
+                || self.components.iter().any(|c| c.id == id)
+            {
                 return Err(Error::InvalidDecode(format!(
                     "invalid sampling factors {h_sampling}x{v_sampling} for component {id}"
                 )));
@@ -353,6 +363,29 @@ impl<'a> JpegDecoder<'a> {
             });
         }
 
+        if num_components == 1 {
+            // A non-interleaved scan has exactly one block per MCU.
+            self.components[0].h_sampling = 1;
+            self.components[0].v_sampling = 1;
+            self.max_h_sampling = 1;
+            self.max_v_sampling = 1;
+        }
+        if self
+            .components
+            .iter()
+            .map(|c| c.h_sampling * c.v_sampling)
+            .sum::<u8>()
+            > 10
+            || self.components[0].h_sampling != self.max_h_sampling
+            || self.components[0].v_sampling != self.max_v_sampling
+            || self.components.iter().any(|c| {
+                self.max_h_sampling % c.h_sampling != 0 || self.max_v_sampling % c.v_sampling != 0
+            })
+        {
+            return Err(Error::UnsupportedDecode(
+                "unsupported JPEG sampling layout".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -377,7 +410,17 @@ impl<'a> JpegDecoder<'a> {
             offset += 16;
 
             let num_values: usize = bits.iter().map(|&b| b as usize).sum();
-            if offset + num_values > segment.len() {
+            let mut available = 1i32;
+            for count in bits {
+                available = available * 2 - i32::from(count);
+                if available <= 0 {
+                    return Err(Error::InvalidDecode("invalid JPEG Huffman tree".into()));
+                }
+            }
+            if table_class > 1
+                || !(1..=256).contains(&num_values)
+                || offset + num_values > segment.len()
+            {
                 return Err(Error::InvalidDecode("truncated DHT values".into()));
             }
 
@@ -408,26 +451,19 @@ impl<'a> JpegDecoder<'a> {
 
             offset += 1;
 
-            if precision == 0 {
-                // 8-bit precision
-                if offset + 64 > segment.len() {
-                    return Err(Error::InvalidDecode("truncated DQT".into()));
-                }
-                for i in 0..64 {
-                    self.quant_tables[table_id][i] = segment[offset + i] as u16;
-                }
-                offset += 64;
-            } else {
-                // 16-bit precision
-                if offset + 128 > segment.len() {
-                    return Err(Error::InvalidDecode("truncated DQT".into()));
-                }
-                for i in 0..64 {
-                    self.quant_tables[table_id][i] =
-                        u16::from_be_bytes([segment[offset + i * 2], segment[offset + i * 2 + 1]]);
-                }
-                offset += 128;
+            if precision != 0 || offset + 64 > segment.len() {
+                return Err(Error::InvalidDecode("invalid baseline DQT".into()));
             }
+            for (dest, &value) in self.quant_tables[table_id]
+                .iter_mut()
+                .zip(&segment[offset..offset + 64])
+            {
+                if value == 0 {
+                    return Err(Error::InvalidDecode("zero quantizer".into()));
+                }
+                *dest = u16::from(value);
+            }
+            offset += 64;
         }
 
         Ok(())
@@ -449,7 +485,11 @@ impl<'a> JpegDecoder<'a> {
         }
 
         let num_components = segment[0] as usize;
-        if num_components != self.components.len() {
+        if num_components == 0
+            || num_components != self.components.len()
+            || segment.len() != 4 + 2 * num_components
+            || !segment.ends_with(&[0, 63, 0])
+        {
             return Err(Error::InvalidDecode("SOS component count mismatch".into()));
         }
 
@@ -476,6 +516,18 @@ impl<'a> JpegDecoder<'a> {
                 )));
             }
 
+            let c = &self.components[i];
+            if component_id != c.id {
+                return Err(Error::UnsupportedDecode(
+                    "unexpected scan component order".into(),
+                ));
+            }
+            if self.quant_tables[c.quant_table_id as usize][0] == 0
+                || self.dc_tables[dc_table_id as usize].values.is_empty()
+                || self.ac_tables[ac_table_id as usize].values.is_empty()
+            {
+                return Err(Error::InvalidDecode("undefined JPEG table".into()));
+            }
             self.components[i].dc_table_id = dc_table_id;
             self.components[i].ac_table_id = ac_table_id;
         }
@@ -488,27 +540,41 @@ impl<'a> JpegDecoder<'a> {
         let mcu_width = (self.width as usize).div_ceil(self.max_h_sampling as usize * 8);
         let mcu_height = (self.height as usize).div_ceil(self.max_v_sampling as usize * 8);
 
+        let entropy_data = &self.data[self.pos..];
+        let entropy_end = find_entropy_end(entropy_data);
+        if entropy_data.get(entropy_end + 1) != Some(&EOI) {
+            return Err(Error::InvalidDecode("missing JPEG EOI".into()));
+        }
+        let blocks: usize = self
+            .components
+            .iter()
+            .map(|c| usize::from(c.h_sampling * c.v_sampling))
+            .sum();
+        let num_blocks = mcu_width * mcu_height * blocks;
+        // Each block needs at least a DC and AC symbol, even for flat images.
+        if num_blocks > entropy_end * 4 || num_blocks > (256 << 20) / 64 {
+            return Err(Error::InvalidDecode(
+                "invalid or excessive JPEG block count".into(),
+            ));
+        }
         // Allocate component data
-        let mut comp_data: Vec<Vec<i16>> = self
+        let mut comp_data: Vec<Vec<u8>> = self
             .components
             .iter()
             .map(|c| {
                 let w = mcu_width * c.h_sampling as usize * 8;
                 let h = mcu_height * c.v_sampling as usize * 8;
-                vec![0i16; w * h]
+                vec![0u8; w * h]
             })
             .collect();
 
         // Decode MCUs
-        let entropy_start = self.pos;
-        let entropy_end = find_entropy_end(&self.data[entropy_start..]);
-        let entropy_data = &self.data[entropy_start..entropy_start + entropy_end];
-
+        let mut restart = 0;
         let mut reader = MsbBitReader::new(entropy_data);
         let mut dc_pred = vec![0i32; self.components.len()];
         let mut mcu_count = 0u32;
 
-        'mcu_loop: for mcu_y in 0..mcu_height {
+        for mcu_y in 0..mcu_height {
             for mcu_x in 0..mcu_width {
                 // Handle restart markers
                 if self.restart_interval > 0
@@ -517,7 +583,8 @@ impl<'a> JpegDecoder<'a> {
                 {
                     // Reset DC predictors
                     dc_pred.fill(0);
-                    // Skip to next restart marker (handled by bit reader)
+                    reader.marker(RST0 + restart)?;
+                    restart = (restart + 1) % 8;
                 }
 
                 // Decode each component's blocks in this MCU
@@ -531,56 +598,34 @@ impl<'a> JpegDecoder<'a> {
 
                             // Decode DC coefficient
                             let dc_table = &self.dc_tables[comp.dc_table_id as usize];
-                            let category = match dc_table.decode(&mut reader) {
-                                Ok(c) => c,
-                                Err(_) => break 'mcu_loop,
-                            };
-                            let diff = if category > 0 {
-                                match read_amplitude(&mut reader, category) {
-                                    Ok(a) => a,
-                                    Err(_) => break 'mcu_loop,
-                                }
-                            } else {
-                                0
-                            };
-                            dc_pred[comp_idx] += diff;
-                            coeffs[0] = dc_pred[comp_idx] as i16;
+                            let category = dc_table.decode(&mut reader)?;
+                            if category > 11 {
+                                return Err(Error::InvalidDecode("invalid DC category".into()));
+                            }
+                            dc_pred[comp_idx] += read_amplitude(&mut reader, category)?;
+                            coeffs[0] = i16::try_from(dc_pred[comp_idx])
+                                .map_err(|_| Error::InvalidDecode("DC overflow".into()))?;
 
                             // Decode AC coefficients
                             let ac_table = &self.ac_tables[comp.ac_table_id as usize];
                             let mut k = 1;
                             while k < 64 {
-                                let symbol = match ac_table.decode(&mut reader) {
-                                    Ok(s) => s,
-                                    Err(_) => break 'mcu_loop,
-                                };
-
+                                let symbol = ac_table.decode(&mut reader)?;
                                 if symbol == 0 {
-                                    // EOB - remaining coefficients are zero
                                     break;
                                 }
-
-                                let run = (symbol >> 4) & 0x0F;
-                                let size = symbol & 0x0F;
-
-                                if symbol == 0xF0 {
-                                    // ZRL - skip 16 zeros
+                                if symbol == 0xf0 && k <= 48 {
                                     k += 16;
                                     continue;
                                 }
-
-                                k += run as usize;
-                                if k >= 64 {
-                                    break;
+                                k += usize::from(symbol >> 4);
+                                let size = symbol & 15;
+                                if k >= 64 || !(1..=10).contains(&size) {
+                                    return Err(Error::InvalidDecode(
+                                        "invalid AC coefficient".into(),
+                                    ));
                                 }
-
-                                if size > 0 {
-                                    let amp = match read_amplitude(&mut reader, size) {
-                                        Ok(a) => a,
-                                        Err(_) => break 'mcu_loop,
-                                    };
-                                    coeffs[k] = amp as i16;
-                                }
+                                coeffs[k] = read_amplitude(&mut reader, size)? as i16;
                                 k += 1;
                             }
 
@@ -594,15 +639,9 @@ impl<'a> JpegDecoder<'a> {
                             let start_x = (mcu_x * blocks_h + block_x) * 8;
                             let start_y = (mcu_y * blocks_v + block_y) * 8;
 
-                            for by in 0..8 {
-                                for bx in 0..8 {
-                                    let x = start_x + bx;
-                                    let y = start_y + by;
-                                    let idx = y * comp_width + x;
-                                    if idx < comp_data[comp_idx].len() {
-                                        comp_data[comp_idx][idx] = block_pixels[by * 8 + bx] as i16;
-                                    }
-                                }
+                            for (by, row) in block_pixels.as_chunks::<8>().0.iter().enumerate() {
+                                let start = (start_y + by) * comp_width + start_x;
+                                comp_data[comp_idx][start..start + 8].copy_from_slice(row);
                             }
                         }
                     }
@@ -611,17 +650,18 @@ impl<'a> JpegDecoder<'a> {
             }
         }
 
+        reader.marker(EOI)?;
+
         // Convert to final pixel format
         if self.components.len() == 1 {
             // Grayscale - crop MCU-aligned buffer to actual dimensions
             let comp_width = mcu_width * self.components[0].h_sampling as usize * 8;
             let mut pixels = Vec::with_capacity(self.width as usize * self.height as usize);
-            for y in 0..self.height as usize {
-                for x in 0..self.width as usize {
-                    let idx = y * comp_width + x;
-                    let val = comp_data[0].get(idx).copied().unwrap_or(0);
-                    pixels.push(val.clamp(0, 255) as u8);
-                }
+            for row in comp_data[0]
+                .chunks_exact(comp_width)
+                .take(self.height as usize)
+            {
+                pixels.extend_from_slice(&row[..self.width as usize]);
             }
             Ok(JpegImage {
                 width: self.width,
@@ -687,7 +727,7 @@ fn read_amplitude(reader: &mut MsbBitReader, size: u8) -> Result<i32> {
 
 /// Convert YCbCr to RGB.
 fn ycbcr_to_rgb(
-    comp_data: &[Vec<i16>],
+    comp_data: &[Vec<u8>],
     width: usize,
     height: usize,
     components: &[Component],
@@ -721,9 +761,9 @@ fn ycbcr_to_rgb(
             let cr_val = comp_data[2].get(cr_idx).copied().unwrap_or(128) as i32 - 128;
 
             // YCbCr to RGB conversion (ITU-R BT.601)
-            let r = y_val + ((cr_val * 359) >> 8);
-            let g = y_val - ((cb_val * 88 + cr_val * 183) >> 8);
-            let b = y_val + ((cb_val * 454) >> 8);
+            let r = y_val + ((cr_val * 91881 + 32768) >> 16);
+            let g = y_val + ((-cb_val * 22554 - cr_val * 46802 + 32768) >> 16);
+            let b = y_val + ((cb_val * 116130 + 32768) >> 16);
 
             pixels.push(r.clamp(0, 255) as u8);
             pixels.push(g.clamp(0, 255) as u8);
@@ -1144,8 +1184,7 @@ mod tests {
 
     #[test]
     fn test_decode_missing_dht() {
-        // SOF but no DHT before SOS - decoder uses empty default tables
-        // and will fail to decode MCUs, returning a zeroed image.
+        // A missing table must not produce a fabricated black image.
         let mut jpeg = Vec::new();
         jpeg.extend_from_slice(&[0xFF, 0xD8]); // SOI
 
@@ -1158,18 +1197,13 @@ mod tests {
             0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
         ]);
 
-        // SOS without DHT - decoder handles gracefully with empty tables
+        // SOS without DHT
         jpeg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
 
         jpeg.extend_from_slice(&[0xFF, 0xD9]); // EOI
 
         let result = decode_jpeg(&jpeg);
-        // Decoder returns Ok but with zeroed/partial data due to missing Huffman tables
-        // This is acceptable behavior - the decoder handles malformed input gracefully
-        assert!(result.is_ok());
-        let image = result.unwrap();
-        assert_eq!(image.width, 8);
-        assert_eq!(image.height, 8);
+        assert!(matches!(result, Err(Error::InvalidDecode(_))));
     }
 
     #[test]

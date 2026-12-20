@@ -26,6 +26,7 @@ export default defineConfig({
 			name: 'chromium',
 			use: { 
 				...devices['Desktop Chrome'],
+				channel: process.platform === 'darwin' ? 'chromium' : undefined,
 				viewport: { width: 1280, height: 720 },
 			},
 		},

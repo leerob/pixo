@@ -2,6 +2,7 @@
 name = "pixo"
 version = "0.4.1"
 edition = "2021"
+rust-version = "1.88"
 description = "A minimal-dependency, high-performance image compression library"
 license = "MIT"
 readme = "README.md"
@@ -47,24 +48,24 @@ wasm = ["wasm-bindgen", "talc"]
 rayon = { version = "1.10", optional = true }
 clap = { version = "4.5", features = ["derive"], optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 talc = { version = "4", optional = true, default-features = false, features = ["lock_api"] }
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["html_reports"] }
-image = "=0.25.5"
+image = { version = "0.25.5", default-features = false, features = ["png", "jpeg"] }
 png = "0.17"
 rand = "0.8"
-reqwest = { version = "=0.11.14", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
 proptest = "1.5"
 flate2 = "1.0"
-url = { version = "=2.4.1", default-features = true }
 imagequant = "=4.3.3"
 jpeg-encoder = { version = "0.6", features = ["simd"] }
 lodepng = "3"
 libdeflater = "1"
 zopfli = "0.8"
-
 
 [[bench]]
 name = "components"
@@ -76,15 +77,17 @@ harness = false
 
 [profile.release]
 lto = true              # Link-time optimization (merges all code, removes unused)
-opt-level = "z"         # Optimize for size
+opt-level = 3
 codegen-units = 1       # Single codegen unit for better optimization
 panic = "abort"         # Remove unwinding code
 strip = true            # Strip symbols from binary
 
+[profile.wasm-release]
+inherits = "release"
+strip = false
+opt-level = "z"
+
 [profile.bench]
-# Benchmarks need panic = "unwind" for Criterion to work properly
-# (it uses panic catching for outlier detection and internal error handling)
-panic = "unwind"
 lto = false             # Faster compilation for benchmarks
 opt-level = 3           # Optimize for speed, not size
 
@@ -99,3 +102,8 @@ manual_is_multiple_of = "allow"
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[example]]
+name = "workloads"
+path = "examples/workloads.rs"
+required-features = ["cli"]

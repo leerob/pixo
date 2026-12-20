@@ -57,10 +57,14 @@ test.describe("Web Worker Compression", () => {
 
     await expect(widthInput).toBeVisible();
     await widthInput.fill("800");
-    await heightInput.fill("600");
+    await expect(heightInput).toHaveValue("534");
 
     await page.getByRole("button", { name: "Resize" }).click();
 
+    await expect(page.getByTestId("image-dimensions")).toHaveText(
+      "2864 × 1912 → 800 × 534",
+      { timeout: 30000 },
+    );
     await expect(page.getByTestId("compressed-image-overlay")).toBeVisible({
       timeout: 30000,
     });

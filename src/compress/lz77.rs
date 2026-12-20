@@ -87,61 +87,69 @@ struct LevelConfig {
 /// across iterations (only the cost model changes), so we cache them to avoid
 /// recomputing expensive hash chain traversals.
 ///
-/// This provides 2-3x speedup for `deflate_optimal` with multiple iterations.
+/// Store one (last length, distance) pair per constant-distance run.
+/// The public array view is materialized only for callers of get/set.
 pub struct LongestMatchCache {
-    /// For each position: (sublen, max_length)
-    /// sublen[len] = shortest distance achieving a match of length `len` (0 if none)
-    entries: Vec<CacheEntry>,
+    ends: Vec<usize>,
+    runs: Vec<(u16, u16)>,
+    source: Option<Vec<u8>>,
+    views: std::sync::OnceLock<Vec<MatchView>>,
 }
 
-/// A single cache entry storing match information for one position.
-#[derive(Clone)]
-struct CacheEntry {
-    /// Shortest distance for each match length (indexed by length, 0-258).
-    /// sublen[len] = distance, or 0 if no match of that length exists.
-    sublen: Box<[u16; 259]>,
-    /// Maximum match length found at this position.
-    max_length: u16,
-}
-
-impl Default for CacheEntry {
-    fn default() -> Self {
-        Self {
-            sublen: Box::new([0u16; 259]),
-            max_length: 0,
-        }
-    }
-}
+type MatchView = std::sync::OnceLock<(Box<[u16; 259]>, usize)>;
 
 impl LongestMatchCache {
     /// Create a new cache for data of the given length.
     pub fn new(data_len: usize) -> Self {
         Self {
-            entries: (0..data_len).map(|_| CacheEntry::default()).collect(),
+            ends: vec![0; data_len + 1],
+            runs: Vec::new(),
+            source: None,
+            views: Default::default(),
         }
+    }
+
+    fn ranges(&self, pos: usize) -> &[(u16, u16)] {
+        &self.runs[self.ends[pos]..self.ends[pos + 1]]
+    }
+
+    fn views(&self) -> &[MatchView] {
+        self.views
+            .get_or_init(|| (1..self.ends.len()).map(|_| MatchView::new()).collect())
     }
 
     /// Get cached match data for a position.
-    #[inline]
     pub fn get(&self, pos: usize) -> Option<(&[u16; 259], usize)> {
-        self.entries
-            .get(pos)
-            .map(|e| (&*e.sublen, e.max_length as usize))
+        let (values, length) = self.views().get(pos)?.get_or_init(|| {
+            let mut values = Box::new([0; 259]);
+            let mut start = MIN_MATCH_LENGTH;
+            for &(end, distance) in self.ranges(pos) {
+                values[start..=end as usize].fill(distance);
+                start = end as usize + 1;
+            }
+            (values, self.ranges(pos).last().map_or(0, |r| r.0 as usize))
+        });
+        Some((values, *length))
     }
 
-    /// Store match data for a position.
-    #[inline]
+    /// Store a manually supplied entry. A subsequent parse must rebuild
+    /// unverified matches, which may refer to unrelated input.
     pub fn set(&mut self, pos: usize, sublen: [u16; 259], max_length: usize) {
-        if let Some(entry) = self.entries.get_mut(pos) {
-            *entry.sublen = sublen;
-            entry.max_length = max_length as u16;
+        if pos < self.ends.len() - 1 {
+            self.source = None;
+            self.views();
+            let view = &mut self.views.get_mut().unwrap()[pos];
+            *view = MatchView::from((Box::new(sublen), max_length));
         }
     }
 
-    /// Check if the cache has been populated (max_length > 0 for at least one entry).
-    #[inline]
+    /// Whether any position has a match.
     pub fn is_populated(&self) -> bool {
-        self.entries.iter().any(|e| e.max_length > 0)
+        !self.runs.is_empty()
+            || self
+                .views
+                .get()
+                .is_some_and(|views| views.iter().any(|v| v.get().is_some_and(|(_, n)| *n > 0)))
     }
 }
 
@@ -422,8 +430,8 @@ impl Lz77Compressor {
         // Reset hash tables
         self.head.fill(-1);
         self.head3.fill(-1);
-        for bucket in &mut self.ht_buckets {
-            *bucket = [-1; HT_BUCKET_SIZE];
+        if self.config.use_ht {
+            self.ht_buckets.fill([-1; HT_BUCKET_SIZE]);
         }
         self.prev.fill(-1);
 
@@ -960,15 +968,10 @@ impl Lz77Compressor {
             let length = self.match_length(data, match_pos, pos);
 
             if length >= MIN_MATCH_LENGTH && !(length == 3 && distance > 8192) {
-                // For each length from MIN_MATCH_LENGTH to length, if we haven't
-                // seen a match of that length yet OR this distance is shorter,
-                // record it. Shorter distances are better for compression.
-                for len in MIN_MATCH_LENGTH..=length {
-                    if sublen[len] == 0 || (distance as u16) < sublen[len] {
-                        sublen[len] = distance as u16;
-                    }
-                }
+                // Hash chains visit the nearest candidate first. Older
+                // candidates can only improve lengths beyond the current best.
                 if length > max_length {
+                    sublen[(max_length + 1).max(MIN_MATCH_LENGTH)..=length].fill(distance as u16);
                     max_length = length;
                     if max_length >= MAX_MATCH_LENGTH {
                         break;
@@ -1074,15 +1077,31 @@ impl Lz77Compressor {
         }
 
         let n = data.len();
-        let use_cache = cache.is_populated();
-
-        // Only reset hash tables if we're populating the cache
-        if !use_cache {
+        if cache.source.as_deref() != Some(data) {
             self.head.fill(-1);
             self.head3.fill(-1);
             self.prev.fill(-1);
+            cache.views.take();
+            cache.runs.clear();
+            cache.ends.resize(n + 1, 0);
+            for i in 0..n {
+                let (distances, longest) = self.find_match_with_sublen(data, i);
+                self.update_hash(data, i);
+                for len in MIN_MATCH_LENGTH..=longest {
+                    if len == longest || distances[len] != distances[len + 1] {
+                        cache.runs.push((len as u16, distances[len]));
+                    }
+                }
+                cache.ends[i + 1] = cache.runs.len();
+            }
+            cache.source = Some(data.to_vec());
         }
 
+        let mut length_cost = [0.; MAX_MATCH_LENGTH + 1];
+        for len in MIN_MATCH_LENGTH..=MAX_MATCH_LENGTH {
+            let (sym, extra) = length_to_symbol(len as u16);
+            length_cost[len] = cost_model.lit_len_costs[sym as usize] + extra as f32;
+        }
         // costs[i] = minimum cost to encode bytes 0..i
         // length_array[i] = length of token that ends at position i in the optimal path
         // dist_array[i] = distance for that token (0 for literals)
@@ -1106,34 +1125,19 @@ impl Lz77Compressor {
                 dist_array[i + 1] = 0;
             }
 
-            // Get match data - either from cache or by computing
-            let (sublen, max_len) = if use_cache {
-                // Use cached match data
-                cache.get(i).unwrap_or((&[0u16; 259], 0))
-            } else {
-                // Compute and cache match data
-                let (sublen, max_len) = self.find_match_with_sublen(data, i);
-                cache.set(i, sublen, max_len);
-                // Update hash tables for next positions
-                self.update_hash(data, i);
-                // Get reference from cache for use below
-                cache.get(i).unwrap_or((&[0u16; 259], 0))
-            };
-
-            // Try each possible match length
-            for len in MIN_MATCH_LENGTH..=max_len {
-                let dist = sublen[len];
-                if dist == 0 {
-                    continue;
+            let mut start = MIN_MATCH_LENGTH;
+            for &(end, dist) in cache.ranges(i) {
+                let (symbol, extra) = distance_to_symbol(dist);
+                let distance_cost = cost_model.dist_costs[symbol as usize] + extra as f32;
+                for len in start..=end as usize {
+                    let cost = costs[i] + (length_cost[len] + distance_cost);
+                    if cost < costs[i + len] {
+                        costs[i + len] = cost;
+                        length_array[i + len] = len as u16;
+                        dist_array[i + len] = dist;
+                    }
                 }
-
-                let match_cost = costs[i] + cost_model.match_cost(len as u16, dist);
-                let end_pos = i + len;
-                if end_pos <= n && match_cost < costs[end_pos] {
-                    costs[end_pos] = match_cost;
-                    length_array[end_pos] = len as u16;
-                    dist_array[end_pos] = dist;
-                }
+                start = end as usize + 1;
             }
         }
 
@@ -1146,56 +1150,25 @@ impl Lz77Compressor {
         let n = data.len();
         let mut tokens = Vec::new();
 
-        // Count how many tokens we'll have by walking backwards
-        let mut pos = n;
-        while pos > 0 {
-            let len = length_array[pos] as usize;
-            if len == 0 {
-                // This shouldn't happen if the DP completed correctly
-                break;
-            }
-            pos -= len;
-        }
-
-        // We need to walk forward using the lengths stored at each endpoint
-        // length_array[i] tells us the length of the token that ENDS at position i
-        // So we need to find the sequence of endpoints
-
-        // First, collect all the lengths by walking backward
-        let mut lengths_rev = Vec::new();
-        let mut p = n;
-        while p > 0 {
-            let len = length_array[p] as usize;
-            let dist = dist_array[p];
-            if len == 0 {
-                break;
-            }
-            lengths_rev.push((len, dist));
-            p -= len;
-        }
-
-        // Now emit tokens in forward order
-        let mut data_pos = 0;
-        for (len, dist) in lengths_rev.into_iter().rev() {
-            if len == 1 && dist == 0 {
-                // Literal
-                tokens.push(Token::Literal(data[data_pos]));
+        let mut end = n;
+        while end > 0 {
+            let length = length_array[end];
+            let distance = dist_array[end];
+            debug_assert_ne!(length, 0);
+            end -= length as usize;
+            if distance == 0 {
+                tokens.extend(
+                    data[end..end + length as usize]
+                        .iter()
+                        .rev()
+                        .copied()
+                        .map(Token::Literal),
+                );
             } else {
-                // Defensive: distance must be at least 1; otherwise treat as literal.
-                if dist == 0 {
-                    tokens.push(Token::Literal(data[data_pos]));
-                    data_pos += len;
-                    continue;
-                }
-                // Match
-                tokens.push(Token::Match {
-                    length: len as u16,
-                    distance: dist,
-                });
+                tokens.push(Token::Match { length, distance });
             }
-            data_pos += len;
         }
-
+        tokens.reverse();
         tokens
     }
 }
@@ -1754,9 +1727,7 @@ mod tests {
 
         let data = b"abcdXYZWabcdPQRS";
 
-        for bucket in &mut compressor.ht_buckets {
-            *bucket = [-1; HT_BUCKET_SIZE];
-        }
+        compressor.ht_buckets.fill([-1; HT_BUCKET_SIZE]);
 
         let hash = hash4_ht(data, 0);
         compressor.ht_buckets[hash][0] = 0;
@@ -2197,36 +2168,11 @@ mod trace_backwards_tests {
 
         let tokens = compressor.trace_backwards(&length_array, &dist_array, data);
 
-        // With the bug:
-        // - Token (5, 0): emits literal 'a', data_pos += 1 (should be += 5)
-        // - Token (2, 0): emits literal 'b', data_pos += 1 (should be += 2)
-        // Result: 2 tokens producing 2 bytes
-        //
-        // Without the bug:
-        // - Token (5, 0): emits literal 'a', data_pos += 5
-        // - Token (2, 0): emits literal 'f', data_pos += 2
-        // Result: 2 tokens producing 2 bytes, but from correct positions
-
-        // The bug causes data_pos to be incorrect, so subsequent literals read wrong bytes.
-        // With bug: tokens are [Literal('a'), Literal('b')]
-        // Without bug: tokens are [Literal('a'), Literal('f')]
-
-        assert_eq!(tokens.len(), 2, "Should produce 2 tokens");
-
-        // Verify the second token reads from the correct position (byte 5 = 'f', not byte 1 = 'b')
-        match tokens[1] {
-            Token::Literal(b) => {
-                assert_eq!(
-                    b, b'f',
-                    "Second literal should be 'f' (byte at position 5), got '{}'. \
-                     This indicates data_pos was not advanced correctly.",
-                    b as char
-                );
-            }
-            Token::Match { .. } => {
-                panic!("Expected literal, got match");
-            }
-        }
+        // A fallback must preserve every byte, even for an invalid match.
+        assert_eq!(
+            tokens,
+            data.iter().copied().map(Token::Literal).collect::<Vec<_>>()
+        );
     }
 }
 

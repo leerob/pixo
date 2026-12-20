@@ -134,6 +134,16 @@ impl HuffmanTables {
         }
     }
 
+    pub(super) fn write_symbol(&self, writer: &mut BitWriterMsb, dc: bool, luma: bool, symbol: u8) {
+        let code = if dc {
+            self.get_dc_code(symbol, luma)
+        } else {
+            self.get_ac_code(symbol, luma)
+        };
+        debug_assert_ne!(code.length, 0);
+        writer.write_bits(code.code.into(), code.length);
+    }
+
     /// Create Huffman tables from per-symbol code lengths (bits/vals).
     fn from_specs(
         dc_lum: HuffmanSpec,
@@ -292,7 +302,15 @@ fn build_code_table<const N: usize>(
 
 /// Build bits/vals arrays from symbol frequencies. Returns None if all zero or depths exceed 16.
 fn build_bits_vals(counts: &[u64]) -> Option<([u8; 16], Vec<u8>)> {
-    let lengths = build_code_lengths(counts)?;
+    // Reserve the all-ones code for JPEG padding. A dummy leaf costs far
+    // less than adding one extra bit to every real symbol.
+    if counts.iter().all(|&count| count == 0) {
+        return None;
+    }
+    let mut frequencies = counts.to_vec();
+    frequencies.push(1);
+    let mut lengths = build_code_lengths(&frequencies)?;
+    lengths.pop();
     let mut bits = [0u8; 16];
     for &len in &lengths {
         if len == 0 {
@@ -301,7 +319,8 @@ fn build_bits_vals(counts: &[u64]) -> Option<([u8; 16], Vec<u8>)> {
         if len as usize > bits.len() {
             return None;
         }
-        bits[(len - 1) as usize] += 1;
+        let slot = &mut bits[(len - 1) as usize];
+        *slot = slot.checked_add(1)?;
     }
     // vals ordered by increasing length then symbol id
     let mut vals: Vec<u8> = (0..lengths.len())
@@ -359,7 +378,7 @@ fn build_code_lengths(counts: &[u64]) -> Option<Vec<u8>> {
         let Reverse((f2, i2)) = heap.pop().unwrap();
         let idx = nodes.len();
         nodes.push(Node {
-            _freq: f1 + f2,
+            _freq: f1.checked_add(f2)?,
             left: Some(i1),
             right: Some(i2),
             symbol: None,
@@ -373,7 +392,7 @@ fn build_code_lengths(counts: &[u64]) -> Option<Vec<u8>> {
     while let Some((idx, depth)) = stack.pop() {
         let node = &nodes[idx];
         if let Some(sym) = node.symbol {
-            let len = depth + 1;
+            let len = depth;
             if len > 16 {
                 return None;
             }
@@ -552,7 +571,7 @@ mod tests {
         let lengths = build_code_lengths(&counts);
         assert!(lengths.is_some());
         let lengths = lengths.unwrap();
-        // Both should have equal length (the implementation uses depth+1 in tree traversal)
+        // Both should have equal length
         assert_eq!(lengths[0], lengths[1]);
         assert!(lengths[0] > 0);
     }

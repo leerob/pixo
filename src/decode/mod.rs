@@ -43,3 +43,20 @@ mod png;
 
 pub use jpeg::{decode_jpeg, JpegImage};
 pub use png::{decode_png, PngImage};
+
+/// Resource limits for the built-in decoders and CLI.
+pub const MAX_INPUT_BYTES: usize = 256 << 20;
+/// Maximum number of decoded pixels, independent of sample depth.
+pub const MAX_PIXELS: u64 = 64 << 20;
+
+pub(crate) fn validate_dimensions(width: u32, height: u32) -> crate::Result<()> {
+    if width == 0 || height == 0 {
+        return Err(crate::Error::InvalidDimensions { width, height });
+    }
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return Err(crate::Error::InvalidDecode(
+            "decoded pixel limit exceeded".into(),
+        ));
+    }
+    Ok(())
+}

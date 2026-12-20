@@ -29,12 +29,12 @@ export type CompressResult = {
 };
 
 // Dynamically imported WASM module (client-side only)
-let wasmModule: typeof import('$lib/pixo-wasm/pixo.js') | null = null;
+let wasmModule: typeof import('#lib/pixo-wasm/pixo.js') | null = null;
 let initialized: Promise<void> | null = null;
 
 export function initWasm() {
 	if (!initialized) {
-		initialized = import('$lib/pixo-wasm/pixo.js').then(async (mod) => {
+		initialized = import('#lib/pixo-wasm/pixo.js').then(async (mod) => {
 			await mod.default();
 			wasmModule = mod;
 		});
@@ -66,7 +66,7 @@ export async function compressImage(imageData: ImageData, options: CompressOptio
 		// If the image has no meaningful alpha, encode as RGB (color_type 2) for smaller output
 		const useRgb = options.hasAlpha === false;
 		const colorType = useRgb ? 2 : 3;
-		const pixelData = useRgb ? rgbaToRgb(imageData.data) : new Uint8Array(imageData.data);
+		const pixelData = useRgb ? rgbaToRgb(imageData.data) : new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength);
 
 		const preset = options.preset ?? 1; // Default to balanced
 		const lossy = options.lossy ?? true; // Default to lossy for smaller files
@@ -87,7 +87,7 @@ export async function compressImage(imageData: ImageData, options: CompressOptio
 	}
 
 	const elapsedMs = performance.now() - t0;
-	const blob = new Blob([new Uint8Array(bytes)], { type: mime });
+	const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: mime });
 	return { bytes, blob, elapsedMs };
 }
 
@@ -123,6 +123,10 @@ export async function resizeImage(imageData: ImageData, options: ResizeOptions):
 
 	let targetWidth = options.width;
 	let targetHeight = options.height;
+	if (![targetWidth, targetHeight].every(n => Number.isInteger(n) && n > 0 && n <= 16384)
+		|| targetWidth * targetHeight > 32 * 1024 * 1024) {
+		throw new Error('Use dimensions up to 16,384 per side and 32 megapixels total.');
+	}
 
 	// Maintain aspect ratio if requested
 	if (options.maintainAspectRatio) {
@@ -146,7 +150,7 @@ export async function resizeImage(imageData: ImageData, options: ResizeOptions):
 	const colorType = 3; // RGBA
 
 	const resizedData = wasmModule.resizeImage(
-		new Uint8Array(imageData.data),
+		new Uint8Array(imageData.data.buffer, imageData.data.byteOffset, imageData.data.byteLength),
 		imageData.width,
 		imageData.height,
 		targetWidth,
@@ -155,33 +159,5 @@ export async function resizeImage(imageData: ImageData, options: ResizeOptions):
 		algorithm
 	);
 
-	return new ImageData(new Uint8ClampedArray(resizedData), targetWidth, targetHeight);
-}
-
-/**
- * Calculate new dimensions maintaining aspect ratio.
- *
- * @param srcWidth - Original width
- * @param srcHeight - Original height
- * @param maxWidth - Maximum target width
- * @param maxHeight - Maximum target height
- * @returns New dimensions that fit within max bounds while maintaining aspect ratio
- */
-export function calculateResizeDimensions(
-	srcWidth: number,
-	srcHeight: number,
-	maxWidth: number,
-	maxHeight: number
-): { width: number; height: number } {
-	const aspectRatio = srcWidth / srcHeight;
-
-	let width = maxWidth;
-	let height = Math.round(maxWidth / aspectRatio);
-
-	if (height > maxHeight) {
-		height = maxHeight;
-		width = Math.round(maxHeight * aspectRatio);
-	}
-
-	return { width: Math.max(1, width), height: Math.max(1, height) };
+	return new ImageData(new Uint8ClampedArray(resizedData.buffer as ArrayBuffer, resizedData.byteOffset, resizedData.byteLength), targetWidth, targetHeight);
 }

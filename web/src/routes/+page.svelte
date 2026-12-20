@@ -1,13 +1,16 @@
 <script lang="ts">
-  import { compressImage, resizeImage } from "$lib/compress-client";
+  import { compressImage, initWorker } from "#lib/compress-client";
   import {
-    initWasm,
-    calculateResizeDimensions,
+    type ResizeOptions,
     type PresetLevel,
     type ResizeAlgorithm,
-  } from "$lib/wasm";
+  } from "#lib/wasm";
+  import { calculateResizeDimensions } from "#lib/dimensions";
   import { onDestroy, onMount } from "svelte";
-  import JSZip from "jszip";
+  const active = new Map<string, AbortController>();
+  let inputError = $state("");
+  let batch = 0;
+  let loading = Promise.resolve();
 
   type JobStatus = "idle" | "compressing" | "done" | "error";
 
@@ -82,7 +85,7 @@
 
   const fileInputId = "file-input";
 
-  let completedJobs = $derived(jobs.filter((j) => j.result));
+  let completedJobs = $derived(jobs.filter((j) => j.status === "done" && j.result));
   let totalOriginal = $derived(
     completedJobs.reduce((sum, j) => sum + j.size, 0),
   );
@@ -119,7 +122,8 @@
     selectedJob ? selectedJob.width / selectedJob.height : 1,
   );
 
-  function handleResizeToggle() {
+  function handleResizeToggle(event: Event) {
+    resizeEnabled = (event.currentTarget as HTMLInputElement).checked;
     if (resizeEnabled && selectedJob) {
       // When enabling resize, set dimensions to image dimensions
       resizeWidth = selectedJob.width;
@@ -130,6 +134,7 @@
       lastAppliedAlgorithm = resizeAlgorithm;
       resizePending = false;
     } else {
+      if (selectedJob?.result && wasResized) compressJob(selectedJob);
       resizePending = false;
     }
   }
@@ -147,25 +152,34 @@
     );
   }
 
-  function handleWidthInput() {
+  function handleWidthInput(event: Event) {
+    resizeWidth = (event.currentTarget as HTMLInputElement).valueAsNumber;
     if (resizeMaintainAspect && selectedJob) {
       resizeHeight = Math.max(1, Math.round(resizeWidth / selectedAspectRatio));
     }
     resizePending = hasResizeChanges();
   }
 
-  function handleHeightInput() {
+  function handleHeightInput(event: Event) {
+    resizeHeight = (event.currentTarget as HTMLInputElement).valueAsNumber;
     if (resizeMaintainAspect && selectedJob) {
       resizeWidth = Math.max(1, Math.round(resizeHeight * selectedAspectRatio));
     }
     resizePending = hasResizeChanges();
   }
 
-  function handleAlgorithmChange() {
+  function handleAlgorithmChange(event: Event) {
+    resizeAlgorithm = (event.currentTarget as HTMLSelectElement).value as ResizeAlgorithm;
     resizePending = hasResizeChanges();
   }
 
   function applyResize() {
+    if (![resizeWidth, resizeHeight].every(n => Number.isInteger(n) && n >= 1 && n <= 16384)
+      || resizeWidth * resizeHeight > 32 * 1024 * 1024) {
+      inputError = "Use whole numbers up to 16,384 per side and 32 megapixels total.";
+      return;
+    }
+    inputError = "";
     lastAppliedWidth = resizeWidth;
     lastAppliedHeight = resizeHeight;
     lastAppliedAlgorithm = resizeAlgorithm;
@@ -249,12 +263,12 @@
   }
 
   onMount(() => {
-    initWasm()
+    initWorker()
       .then(() => {
         wasmReady = true;
       })
-      .catch((err) => {
-        console.error("Failed to load WASM:", err);
+      .catch(() => {
+        inputError = "Could not start the image worker. Reload the page to retry.";
       });
 
     const handler = (e: KeyboardEvent) => {
@@ -302,54 +316,44 @@
     target.value = "";
   }
 
-  function createThumbnail(imageData: ImageData, maxSize: number = 80): string {
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return "";
-
-    const scale = Math.min(
-      maxSize / imageData.width,
-      maxSize / imageData.height,
-    );
-    canvas.width = Math.round(imageData.width * scale);
-    canvas.height = Math.round(imageData.height * scale);
-
-    const tempCanvas = document.createElement("canvas");
-    const tempCtx = tempCanvas.getContext("2d");
-    if (!tempCtx) return "";
-    tempCanvas.width = imageData.width;
-    tempCanvas.height = imageData.height;
-    tempCtx.putImageData(imageData, 0, 0);
-
-    ctx.drawImage(tempCanvas, 0, 0, canvas.width, canvas.height);
-    return canvas.toDataURL("image/jpeg", 0.7);
+  async function decodeFile(file: File, remaining: number) {
+    if (file.size > 64 * 1024 * 1024) throw new Error("Files must be 64 MiB or smaller.");
+    const bitmap = await createImageBitmap(file);
+    try {
+      const { width, height } = bitmap;
+      if (width > 16384 || height > 16384 || width * height > 32 * 1024 * 1024)
+        throw new Error("Image exceeds the 16,384 side or 32 megapixel limit.");
+      if (width * height > remaining) throw new Error("Remove some images to stay under the batch limit.");
+      const canvas = document.createElement("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("Canvas context not available.");
+      canvas.width = width;
+      canvas.height = height;
+      ctx.drawImage(bitmap, 0, 0);
+      const imageData = ctx.getImageData(0, 0, width, height);
+      const scale = 80 / Math.max(width, height);
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const thumbnailUrl = canvas.toDataURL("image/jpeg", 0.7);
+      return { imageData, width, height, thumbnailUrl, hasAlpha: detectAlpha(imageData.data) };
+    } finally {
+      bitmap.close();
+    }
   }
 
-  async function decodeFile(file: File) {
-    const canvas = document.createElement("canvas");
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) throw new Error("Canvas context not available.");
-    const bitmap = await createImageBitmap(file);
-    const width = bitmap.width;
-    const height = bitmap.height;
-    canvas.width = width;
-    canvas.height = height;
-    ctx.clearRect(0, 0, width, height);
-    ctx.drawImage(bitmap, 0, 0);
-    const imageData = ctx.getImageData(0, 0, width, height);
-    bitmap.close();
-    return {
-      imageData,
-      width,
-      height,
-      hasAlpha: detectAlpha(imageData.data),
-    };
+  function cancelJob(id: string) {
+    active.get(id)?.abort();
+    active.delete(id);
   }
 
   async function compressJob(job: Job) {
     const jobIndex = jobs.findIndex((j) => j.id === job.id);
     if (jobIndex === -1) return;
 
+    cancelJob(job.id);
+    const controller = new AbortController();
+    active.set(job.id, controller);
     jobs[jobIndex] = {
       ...jobs[jobIndex],
       status: "compressing",
@@ -358,8 +362,8 @@
 
     try {
       // Apply resize if enabled
-      let imageDataToCompress = job.imageData;
-      if (resizeEnabled) {
+      let resize: ResizeOptions | undefined;
+      if (resizeEnabled && !hasMultipleJobs) {
         const targetDims = resizeMaintainAspect
           ? calculateResizeDimensions(
               job.width,
@@ -374,12 +378,11 @@
           targetDims.width !== job.width ||
           targetDims.height !== job.height
         ) {
-          imageDataToCompress = await resizeImage(job.imageData, {
+          resize = {
             width: targetDims.width,
             height: targetDims.height,
             algorithm: resizeAlgorithm,
-            maintainAspectRatio: false, // Already calculated
-          });
+          };
         }
       }
 
@@ -388,7 +391,7 @@
       // PNG slider: 0=Smaller(left), 1=Auto, 2=Faster(right)
       // Map to presets: 0->2(max), 1->1(balanced), 2->0(fast)
       const pngPresetValue = (2 - globalOptions.pngPreset) as PresetLevel;
-      const { blob, elapsedMs } = await compressImage(imageDataToCompress, {
+      const { blob, elapsedMs, width, height } = await compressImage(job.imageData, {
         ...globalOptions,
         format: jobFormat,
         hasAlpha: job.hasAlpha,
@@ -396,25 +399,24 @@
         preset: jobFormat === "png" ? pngPresetValue : (1 as PresetLevel),
         // Pass lossy option for PNG (inverted from lossless checkbox)
         lossy: jobFormat === "png" ? !globalOptions.pngLossless : undefined,
-      });
+      }, resize, controller.signal);
+      if (controller.signal.aborted) return;
+      wasmReady = true;
       const url = URL.createObjectURL(blob);
       if (job.result?.url) URL.revokeObjectURL(job.result.url);
       const savings =
         job.size > 0 ? ((job.size - blob.size) / job.size) * 100 : 0;
-
-      // Store the result dimensions (may differ from original if resized)
-      const resultWidth = imageDataToCompress.width;
-      const resultHeight = imageDataToCompress.height;
 
       const currentIndex = jobs.findIndex((j) => j.id === job.id);
       if (currentIndex !== -1) {
         jobs[currentIndex] = {
           ...jobs[currentIndex],
           status: "done",
-          result: { blob, url, size: blob.size, savings, elapsedMs, width: resultWidth, height: resultHeight },
+          result: { blob, url, size: blob.size, savings, elapsedMs, width, height },
         };
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       const currentIndex = jobs.findIndex((j) => j.id === job.id);
       if (currentIndex !== -1) {
         jobs[currentIndex] = {
@@ -423,11 +425,23 @@
           error: err instanceof Error ? err.message : "Compression failed",
         };
       }
+    } finally {
+      if (active.get(job.id) === controller) active.delete(job.id);
     }
   }
 
-  async function addFiles(fileList: FileList | File[]) {
-    const files = Array.from(fileList).filter((f) => isSupported(f));
+  function addFiles(fileList: FileList | File[]) {
+    const files = Array.from(fileList).filter(isSupported);
+    const generation = batch;
+    loading = loading.then(() => loadFiles(files, generation)).catch(() => {
+      inputError = "Could not load images.";
+    });
+  }
+
+  async function loadFiles(files: File[], generation: number) {
+    if (generation !== batch) return;
+    inputError = "";
+    let remaining = 64 * 1024 * 1024 - jobs.reduce((n, j) => n + j.width * j.height, 0);
     if (files.length === 0) return;
 
     const newJobs: Job[] = [];
@@ -435,13 +449,17 @@
     for (const file of files) {
       let decoded;
       try {
-        decoded = await decodeFile(file);
-      } catch {
+        decoded = await decodeFile(file, remaining);
+      } catch (error) {
+        if (generation !== batch) break;
+        inputError = error instanceof Error ? error.message : "Unable to decode image.";
         continue;
       }
-      const { imageData, width, height, hasAlpha } = decoded;
+      if (generation !== batch) break;
+      const { imageData, width, height, hasAlpha, thumbnailUrl } = decoded;
+      remaining -= width * height;
       const url = URL.createObjectURL(file);
-      const thumbnailUrl = createThumbnail(imageData);
+
       const id = crypto.randomUUID();
 
       newJobs.push({
@@ -460,6 +478,10 @@
       });
     }
 
+    if (generation !== batch) {
+      for (const job of newJobs) URL.revokeObjectURL(job.originalUrl);
+      return;
+    }
     if (newJobs.length === 0) return;
 
     jobs = [...jobs, ...newJobs];
@@ -478,6 +500,7 @@
   }
 
   function removeJob(id: string) {
+    cancelJob(id);
     const job = jobs.find((j) => j.id === id);
     if (job) {
       URL.revokeObjectURL(job.originalUrl);
@@ -504,6 +527,9 @@
   }
 
   function clearAll() {
+    batch++;
+    inputError = "";
+    for (const id of active.keys()) cancelJob(id);
     for (const job of jobs) {
       URL.revokeObjectURL(job.originalUrl);
       if (job.result?.url) URL.revokeObjectURL(job.result.url);
@@ -517,6 +543,8 @@
   }
 
   onDestroy(() => {
+    batch++;
+    for (const id of active.keys()) cancelJob(id);
     for (const job of jobs) {
       URL.revokeObjectURL(job.originalUrl);
       if (job.result?.url) URL.revokeObjectURL(job.result.url);
@@ -548,7 +576,7 @@
   }
 
   async function downloadAllAsZip() {
-    const completed = jobs.filter((j) => j.result);
+    const completed = jobs.filter((j) => j.status === "done" && j.result);
     if (completed.length === 0) return;
 
     if (completed.length === 1) {
@@ -556,12 +584,18 @@
       return;
     }
 
+    const { default: JSZip } = await import("jszip");
     const zip = new JSZip();
+    const names = new Set<string>();
 
     for (const job of completed) {
       if (!job.result) continue;
       const ext = job.type === "image/jpeg" ? "jpg" : "png";
-      const name = job.name.replace(/\.[^/.]+$/, "") + `-compressed.${ext}`;
+      const stem = job.name.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "").replace(/[:\u0000-\u001f]/g, "_") || "image";
+      let name = `${stem}-compressed.${ext}`;
+      for (let n = 2; names.has(name.toLowerCase()); n++)
+        name = `${stem}-compressed-${n}.${ext}`;
+      names.add(name.toLowerCase());
       zip.file(name, job.result.blob);
     }
 
@@ -648,13 +682,8 @@
     isDragging = false;
   }
 
-  async function recompressAll() {
-    for (const job of jobs) {
-      if (job.result?.url) {
-        URL.revokeObjectURL(job.result.url);
-      }
-      compressJob(job);
-    }
+  function recompressAll() {
+    for (const job of jobs) compressJob(job);
   }
 </script>
 
@@ -729,14 +758,11 @@
 
 {#snippet dropView()}
   <div
-    class="flex h-full w-full flex-col items-center justify-center p-4 transition-colors"
-    class:bg-surface-1={dropActive}
+    class={["flex h-full w-full flex-col items-center justify-center p-4 transition-colors", dropActive && "bg-surface-1"]}
     data-testid="drop-zone"
   >
     <div
-      class="flex h-full w-full flex-col items-center justify-center rounded border-2 border-dashed transition-colors"
-      class:border-neutral-600={dropActive}
-      class:border-neutral-800={!dropActive}
+      class={["flex h-full w-full flex-col items-center justify-center rounded border-2 border-dashed transition-colors", dropActive ? "border-neutral-600" : "border-neutral-800"]}
     >
         <div class="flex flex-col items-center gap-6 text-center">
           <div class="text-neutral-500">
@@ -802,8 +828,7 @@
     >
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div
-        class="relative touch-none"
-        class:cursor-ew-resize={job.result}
+        class={["relative touch-none", job.result && "cursor-ew-resize"]}
         bind:this={imageContainerRef}
         onmousedown={handleMouseDown}
         ontouchstart={handleTouchStart}
@@ -961,9 +986,7 @@
     <div class="w-12 shrink-0 text-right sm:w-16">
       {#if job.result}
         <span
-          class="text-xs font-medium sm:text-sm"
-          class:text-terminal-green={job.result.savings >= 0}
-          class:text-terminal-red={job.result.savings < 0}
+          class={["text-xs font-medium sm:text-sm", job.result.savings >= 0 ? "text-terminal-green" : "text-terminal-red"]}
           data-testid="job-savings"
         >
           {formatSavings(job.result.savings)}
@@ -1024,6 +1047,9 @@
 {/snippet}
 
 {#snippet controlsFooter()}
+  {#if inputError}
+    <p role="alert" class="text-sm text-terminal-red px-4 py-2">{inputError}</p>
+  {/if}
   <footer
     class="flex min-h-14 flex-col gap-2 border-t border-border bg-surface-1 px-3 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:gap-4 sm:px-4 sm:py-2"
     data-testid="controls-footer"
@@ -1050,7 +1076,7 @@
             step="1"
             class="w-16 sm:w-20"
             bind:value={globalOptions.quality}
-            onchange={recompressAll}
+            onchange={() => queueMicrotask(recompressAll)}
             data-testid="quality-slider"
           />
           <span class="w-6 sm:w-8 text-neutral-400" data-testid="quality-value"
@@ -1067,7 +1093,7 @@
             step="1"
             class="w-16 sm:w-24"
             bind:value={globalOptions.pngPreset}
-            onchange={recompressAll}
+            onchange={() => queueMicrotask(recompressAll)}
             data-testid="png-preset-slider"
           />
           <span class="text-neutral-500 whitespace-nowrap">Faster</span>
@@ -1080,7 +1106,7 @@
             type="checkbox"
             class="accent-neutral-400"
             bind:checked={globalOptions.pngLossless}
-            onchange={recompressAll}
+            onchange={() => queueMicrotask(recompressAll)}
             data-testid="png-lossless-checkbox"
           />
           <span class="text-neutral-400">Lossless</span>
@@ -1178,9 +1204,7 @@
           >
         </div>
         <span
-          class="font-medium"
-          class:text-terminal-green={totalSavingsPct >= 0}
-          class:text-terminal-red={totalSavingsPct < 0}
+          class={["font-medium", totalSavingsPct >= 0 ? "text-terminal-green" : "text-terminal-red"]}
           data-testid="total-savings"
         >
           {formatSavings(totalSavingsPct)}

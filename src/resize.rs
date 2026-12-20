@@ -258,7 +258,27 @@ fn resize_impl(
             actual: 0,
         })?;
 
+    // A pair of narrow, transposed images can have a huge intermediate
+    // even if both endpoints fit. Bound weights and scratch space too.
+    let lanczos = matches!(algorithm, ResizeAlgorithm::Lanczos3);
+    if output_len > 256 << 20
+        || (lanczos
+            && (src_height as u64 * dst_width as u64 * bytes_per_pixel as u64 > 256 << 20
+                || u64::from(src_width)
+                    + u64::from(src_height)
+                    + u64::from(dst_width)
+                    + u64::from(dst_height)
+                    > 1 << 21))
+    {
+        return Err(Error::CompressionError(
+            "Resize exceeds memory limits".into(),
+        ));
+    }
     output.clear();
+    if src_width == dst_width && src_height == dst_height {
+        output.extend_from_slice(data);
+        return Ok(());
+    }
     output.resize(output_len, 0);
 
     // Dispatch to appropriate algorithm
@@ -351,13 +371,21 @@ fn resize_bilinear(
     };
 
     for dst_y in 0..dst_height {
-        let src_y_f = dst_y as f32 * y_ratio;
+        let src_y_f = if dst_height == 1 {
+            (src_height - 1) as f32 * 0.5
+        } else {
+            (dst_y as f32 * y_ratio).min((src_height - 1) as f32)
+        };
         let src_y0 = src_y_f.floor() as usize;
         let src_y1 = (src_y0 + 1).min(src_height - 1);
         let y_frac = src_y_f - src_y0 as f32;
 
         for dst_x in 0..dst_width {
-            let src_x_f = dst_x as f32 * x_ratio;
+            let src_x_f = if dst_width == 1 {
+                (src_width - 1) as f32 * 0.5
+            } else {
+                (dst_x as f32 * x_ratio).min((src_width - 1) as f32)
+            };
             let src_x0 = src_x_f.floor() as usize;
             let src_x1 = (src_x0 + 1).min(src_width - 1);
             let x_frac = src_x_f - src_x0 as f32;

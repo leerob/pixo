@@ -99,6 +99,9 @@ fn calculate_expected_size(ihdr: &IhdrData) -> Result<usize> {
 
 /// Decode a PNG image from bytes.
 pub fn decode_png(data: &[u8]) -> Result<PngImage> {
+    if data.len() > super::MAX_INPUT_BYTES {
+        return Err(Error::InvalidDecode("PNG input exceeds size limit".into()));
+    }
     // Verify signature
     if data.len() < 8 || data[..8] != PNG_SIGNATURE {
         return Err(Error::InvalidDecode("not a PNG file".into()));
@@ -110,6 +113,8 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
     let mut palette: Option<Vec<[u8; 3]>> = None;
     let mut trns: Option<Vec<u8>> = None;
     let mut seen_iend = false;
+    let mut seen_idat = false;
+    let mut idat_ended = false;
 
     // Parse chunks
     while pos + 12 <= data.len() {
@@ -117,6 +122,9 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
             u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let chunk_type = &data[pos + 4..pos + 8];
         let chunk_data_start = pos + 8;
+        if length > data.len() - pos - 12 {
+            return Err(Error::InvalidDecode("truncated PNG chunk".into()));
+        }
         let chunk_data_end = chunk_data_start + length;
         let crc_start = chunk_data_end;
         let crc_end = crc_start + 4;
@@ -134,10 +142,7 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
         ]);
 
         // Verify CRC (over type + data)
-        let mut crc_data = Vec::with_capacity(4 + length);
-        crc_data.extend_from_slice(chunk_type);
-        crc_data.extend_from_slice(chunk_data);
-        let computed_crc = crc32(&crc_data);
+        let computed_crc = crc32(&data[pos + 4..crc_start]);
 
         if stored_crc != computed_crc {
             return Err(Error::InvalidDecode(format!(
@@ -146,9 +151,16 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
             )));
         }
 
+        if ihdr.is_none() && chunk_type != b"IHDR" {
+            return Err(Error::InvalidDecode("missing initial IHDR".into()));
+        }
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return Err(Error::InvalidDecode("invalid PNG chunk type".into()));
+        }
+        idat_ended |= seen_idat && chunk_type != b"IDAT";
         match chunk_type {
             b"IHDR" => {
-                if length != 13 {
+                if ihdr.is_some() || length != 13 {
                     return Err(Error::InvalidDecode("invalid IHDR length".into()));
                 }
                 ihdr = Some(IhdrData {
@@ -172,7 +184,19 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
                 });
             }
             b"PLTE" => {
-                if length % 3 != 0 {
+                let h = ihdr.as_ref().unwrap();
+                if palette.is_some()
+                    || trns.is_some()
+                    || seen_idat
+                    || !(3..=768).contains(&length)
+                    || matches!(
+                        h.color_type,
+                        PngColorType::Grayscale | PngColorType::GrayscaleAlpha
+                    )
+                    || (h.color_type == PngColorType::Indexed
+                        && length / 3 > 1usize << h.bit_depth.min(8))
+                    || length % 3 != 0
+                {
                     return Err(Error::InvalidDecode("invalid PLTE length".into()));
                 }
                 let count = length / 3;
@@ -187,17 +211,42 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
                 palette = Some(pal);
             }
             b"tRNS" => {
+                let valid = match ihdr.as_ref().unwrap().color_type {
+                    PngColorType::Indexed => palette.as_ref().is_some_and(|p| length <= p.len()),
+                    PngColorType::Rgb => length == 6,
+                    PngColorType::Grayscale => length == 2,
+                    _ => false,
+                };
+                if !valid || seen_idat || trns.is_some() {
+                    return Err(Error::InvalidDecode("invalid tRNS chunk".into()));
+                }
                 trns = Some(chunk_data.to_vec());
             }
             b"IDAT" => {
+                if idat_ended
+                    || (ihdr.as_ref().unwrap().color_type == PngColorType::Indexed
+                        && palette.is_none())
+                {
+                    return Err(Error::InvalidDecode(
+                        "invalid IDAT order or missing PLTE".into(),
+                    ));
+                }
+                seen_idat = true;
                 idat_data.extend_from_slice(chunk_data);
             }
             b"IEND" => {
+                if length != 0 || crc_end != data.len() {
+                    return Err(Error::InvalidDecode("invalid IEND or trailing data".into()));
+                }
                 seen_iend = true;
                 break;
             }
             _ => {
-                // Skip unknown chunks
+                if chunk_type[0].is_ascii_uppercase() {
+                    return Err(Error::UnsupportedDecode(
+                        "unknown critical PNG chunk".into(),
+                    ));
+                }
             }
         }
 
@@ -211,12 +260,7 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
     let ihdr = ihdr.ok_or_else(|| Error::InvalidDecode("missing IHDR chunk".into()))?;
 
     // Validate dimensions
-    if ihdr.width == 0 || ihdr.height == 0 {
-        return Err(Error::InvalidDimensions {
-            width: ihdr.width,
-            height: ihdr.height,
-        });
-    }
+    super::validate_dimensions(ihdr.width, ihdr.height)?;
     if ihdr.width > MAX_DIMENSION || ihdr.height > MAX_DIMENSION {
         return Err(Error::ImageTooLarge {
             width: ihdr.width,
@@ -261,14 +305,21 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
 
     // Calculate expected decompressed size for pre-allocation and validation
     let expected_size = calculate_expected_size(&ihdr)?;
+    if expected_size > 256 << 20 {
+        return Err(Error::InvalidDecode(
+            "inflated PNG exceeds size limit".into(),
+        ));
+    }
     let decompressed = inflate_zlib_with_size(&idat_data, Some(expected_size))?;
 
     // Reconstruct image from filtered scanlines
-    let pixels = reconstruct_image(&ihdr, &decompressed, palette.as_deref(), trns.as_deref())?;
+    let pixels = reconstruct_image(&ihdr, decompressed, palette.as_deref(), trns.as_deref())?;
 
     // Determine output color type
     // Only use RGBA if tRNS chunk contains non-opaque values
     let color_type = match ihdr.color_type {
+        PngColorType::Grayscale if trns.is_some() => ColorType::GrayAlpha,
+        PngColorType::Rgb if trns.is_some() => ColorType::Rgba,
         PngColorType::Grayscale => ColorType::Gray,
         PngColorType::GrayscaleAlpha => ColorType::GrayAlpha,
         PngColorType::Rgb | PngColorType::Indexed => {
@@ -293,136 +344,115 @@ pub fn decode_png(data: &[u8]) -> Result<PngImage> {
 /// Reconstruct image from filtered scanlines.
 fn reconstruct_image(
     ihdr: &IhdrData,
-    data: &[u8],
+    mut data: Vec<u8>,
     palette: Option<&[[u8; 3]]>,
     trns: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
-    let width = ihdr.width as usize;
-    let height = ihdr.height as usize;
-    let bit_depth = ihdr.bit_depth as usize;
-
-    // Calculate bytes per pixel and row for the raw (pre-unfilter) data
-    let (bpp, scanline_bytes) = match ihdr.color_type {
-        PngColorType::Grayscale => {
-            let bits_per_pixel = bit_depth;
-            let bpp = bits_per_pixel.div_ceil(8);
-            let row_bits = width * bits_per_pixel;
-            let row_bytes = row_bits.div_ceil(8);
-            (bpp.max(1), row_bytes)
-        }
-        PngColorType::Rgb => {
-            let bpp = 3 * bit_depth / 8;
-            (bpp, width * bpp)
-        }
-        PngColorType::Indexed => {
-            let bits_per_pixel = bit_depth;
-            let bpp = 1; // For filter purposes, indexed uses 1 byte per sample unit
-            let row_bits = width * bits_per_pixel;
-            let row_bytes = row_bits.div_ceil(8);
-            (bpp, row_bytes)
-        }
-        PngColorType::GrayscaleAlpha => {
-            let bpp = 2 * bit_depth / 8;
-            (bpp, width * bpp)
-        }
-        PngColorType::Rgba => {
-            let bpp = 4 * bit_depth / 8;
-            (bpp, width * bpp)
-        }
-    };
-
-    let expected_len = height * (1 + scanline_bytes);
-    if data.len() < expected_len {
-        return Err(Error::InvalidDecode(format!(
-            "decompressed data too short: {} < {}",
-            data.len(),
-            expected_len
-        )));
+    // The inflater verified the exact scanline size. Unfilter in place,
+    // compacting away filter bytes as we go. The previous row stays available.
+    let stride = data.len() / ihdr.height as usize;
+    let row_len = stride - 1;
+    let bpp = match ihdr.color_type {
+        PngColorType::Grayscale | PngColorType::Indexed => 1,
+        PngColorType::GrayscaleAlpha => 2,
+        PngColorType::Rgb => 3,
+        PngColorType::Rgba => 4,
+    } * (ihdr.bit_depth as usize).div_ceil(8);
+    let zero = vec![0; row_len];
+    for y in 0..ihdr.height as usize {
+        let start = y * stride;
+        let filter = data[start];
+        let dst = y * row_len;
+        data.copy_within(start + 1..start + stride, dst);
+        let (before, rest) = data.split_at_mut(dst);
+        let prev = if y == 0 {
+            &zero[..]
+        } else {
+            &before[dst - row_len..]
+        };
+        unfilter_row(filter, &mut rest[..row_len], prev, bpp)?;
     }
-
-    // Unfilter scanlines
-    let mut current_row = vec![0u8; scanline_bytes];
-    let mut prev_row = vec![0u8; scanline_bytes];
-    let mut raw_rows = Vec::with_capacity(height * scanline_bytes);
-
-    for y in 0..height {
-        let row_start = y * (1 + scanline_bytes);
-        let filter_type = data[row_start];
-        let row_data = &data[row_start + 1..row_start + 1 + scanline_bytes];
-
-        // Copy to current row
-        current_row.copy_from_slice(row_data);
-
-        // Apply filter reconstruction
-        unfilter_row(filter_type, &mut current_row, &prev_row, bpp)?;
-
-        raw_rows.extend_from_slice(&current_row);
-
-        // Swap rows
-        std::mem::swap(&mut current_row, &mut prev_row);
+    data.truncate(row_len * ihdr.height as usize);
+    if ihdr.bit_depth == 8 && ihdr.color_type != PngColorType::Indexed && trns.is_none() {
+        return Ok(data);
     }
-
-    // Convert to final pixel format
-    convert_to_pixels(ihdr, &raw_rows, palette, trns)
+    convert_to_pixels(ihdr, &data, palette, trns)
 }
 
 /// Reconstruct a row by reversing the PNG filter.
 fn unfilter_row(filter: u8, row: &mut [u8], prev: &[u8], bpp: usize) -> Result<()> {
-    match filter {
-        0 => Ok(()), // None - no change
-        1 => {
-            // Sub: add left byte
-            for i in bpp..row.len() {
-                row[i] = row[i].wrapping_add(row[i - bpp]);
-            }
-            Ok(())
-        }
-        2 => {
-            // Up: add above byte
-            for i in 0..row.len() {
-                row[i] = row[i].wrapping_add(prev[i]);
-            }
-            Ok(())
-        }
-        3 => {
-            // Average: add average of left and above
-            for i in 0..row.len() {
-                let left = if i >= bpp { row[i - bpp] as u16 } else { 0 };
-                let above = prev[i] as u16;
-                row[i] = row[i].wrapping_add(((left + above) / 2) as u8);
-            }
-            Ok(())
-        }
-        4 => {
-            // Paeth: add Paeth predictor
-            for i in 0..row.len() {
-                let a = if i >= bpp { row[i - bpp] } else { 0 };
-                let b = prev[i];
-                let c = if i >= bpp { prev[i - bpp] } else { 0 };
-                row[i] = row[i].wrapping_add(paeth_predictor(a, b, c));
-            }
-            Ok(())
-        }
-        _ => Err(Error::InvalidDecode(format!(
-            "invalid filter type: {filter}"
-        ))),
+    // Process a pixel at a time. The prior pixel stays in registers and
+    // channels are independent, even for packed or 16-bit samples.
+    match bpp {
+        1 => unfilter_pixels::<1>(filter, row, prev),
+        2 => unfilter_pixels::<2>(filter, row, prev),
+        3 => unfilter_pixels::<3>(filter, row, prev),
+        4 => unfilter_pixels::<4>(filter, row, prev),
+        6 => unfilter_pixels::<6>(filter, row, prev),
+        8 => unfilter_pixels::<8>(filter, row, prev),
+        _ => Err(Error::InvalidDecode("invalid filter stride".into())),
     }
 }
 
-/// Paeth predictor function.
+fn unfilter_pixels<const N: usize>(filter: u8, row: &mut [u8], prev: &[u8]) -> Result<()> {
+    let mut left = [0u8; N];
+    let mut upper_left = [0u8; N];
+    let (pixels, tail) = row.as_chunks_mut::<N>();
+    debug_assert!(tail.is_empty());
+    match filter {
+        0 => {}
+        1 => {
+            for pixel in pixels {
+                for i in 0..N {
+                    pixel[i] = pixel[i].wrapping_add(left[i]);
+                }
+                left = *pixel;
+            }
+        }
+        2 => {
+            for (v, &above) in row.iter_mut().zip(prev) {
+                *v = v.wrapping_add(above);
+            }
+        }
+        3 => {
+            for (pixel, above) in pixels.iter_mut().zip(prev.as_chunks::<N>().0) {
+                for i in 0..N {
+                    let avg = ((u16::from(left[i]) + u16::from(above[i])) >> 1) as u8;
+                    pixel[i] = pixel[i].wrapping_add(avg);
+                }
+                left = *pixel;
+            }
+        }
+        4 => {
+            for (pixel, above) in pixels.iter_mut().zip(prev.as_chunks::<N>().0) {
+                for i in 0..N {
+                    pixel[i] =
+                        pixel[i].wrapping_add(paeth_predictor(left[i], above[i], upper_left[i]));
+                }
+                left = *pixel;
+                upper_left = *above;
+            }
+        }
+        _ => {
+            return Err(Error::InvalidDecode(format!(
+                "invalid filter type: {filter}"
+            )))
+        }
+    }
+    Ok(())
+}
+
 #[inline]
 fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
-    let p = a as i32 + b as i32 - c as i32;
-    let pa = (p - a as i32).abs();
-    let pb = (p - b as i32).abs();
-    let pc = (p - c as i32).abs();
-
-    if pa <= pb && pa <= pc {
-        a
-    } else if pb <= pc {
-        b
-    } else {
+    let da = i16::from(b) - i16::from(c);
+    let db = i16::from(a) - i16::from(c);
+    let (pa, pb, pc) = (da.abs(), db.abs(), (da + db).abs());
+    // Strict comparison for c preserves PNG's left, above, diagonal tie order.
+    let closest = if pa <= pb { a } else { b };
+    if pc < pa.min(pb) {
         c
+    } else {
+        closest
     }
 }
 
@@ -437,6 +467,43 @@ fn convert_to_pixels(
     let height = ihdr.height as usize;
     let bit_depth = ihdr.bit_depth;
 
+    // Compare the transparent key at full sample precision, before
+    // downsampling 16-bit channels or expanding packed gray samples.
+    if let Some(key) =
+        trns.filter(|_| matches!(ihdr.color_type, PngColorType::Grayscale | PngColorType::Rgb))
+    {
+        let channels = key.len() / 2;
+        let mut pixels = Vec::with_capacity(width * height * (channels + 1));
+        if bit_depth < 8 {
+            let transparent = u16::from_be_bytes([key[0], key[1]]);
+            for sample in unpack_indices(raw_data, width, height, bit_depth)? {
+                pixels.extend_from_slice(&[
+                    scale_to_8bit(sample, bit_depth),
+                    if u16::from(sample) == transparent {
+                        0
+                    } else {
+                        255
+                    },
+                ]);
+            }
+        } else {
+            let bytes = bit_depth as usize / 8;
+            for pixel in raw_data.chunks_exact(channels * bytes) {
+                let mut transparent = true;
+                for (sample, k) in pixel.chunks_exact(bytes).zip(key.as_chunks::<2>().0) {
+                    transparent &= if bytes == 1 {
+                        *k == [0, sample[0]]
+                    } else {
+                        sample == k
+                    };
+                    pixels.push(sample[0]);
+                }
+                pixels.push(if transparent { 0 } else { 255 });
+            }
+        }
+        return Ok(pixels);
+    }
+
     match ihdr.color_type {
         PngColorType::Grayscale => {
             if bit_depth == 8 {
@@ -444,7 +511,9 @@ fn convert_to_pixels(
             } else if bit_depth == 16 {
                 // Convert 16-bit to 8-bit
                 let pixels: Vec<u8> = raw_data
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|chunk| chunk[0]) // Take high byte
                     .collect();
                 Ok(pixels)
@@ -459,7 +528,9 @@ fn convert_to_pixels(
             } else {
                 // 16-bit: take high bytes
                 let pixels: Vec<u8> = raw_data
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .flat_map(|chunk| [chunk[0], chunk[2]])
                     .collect();
                 Ok(pixels)
@@ -471,7 +542,9 @@ fn convert_to_pixels(
             } else {
                 // 16-bit: take high bytes
                 let pixels: Vec<u8> = raw_data
-                    .chunks_exact(6)
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
                     .flat_map(|chunk| [chunk[0], chunk[2], chunk[4]])
                     .collect();
                 Ok(pixels)
@@ -483,7 +556,9 @@ fn convert_to_pixels(
             } else {
                 // 16-bit: take high bytes
                 let pixels: Vec<u8> = raw_data
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .flat_map(|chunk| [chunk[0], chunk[2], chunk[4], chunk[6]])
                     .collect();
                 Ok(pixels)
@@ -512,7 +587,7 @@ fn convert_to_pixels(
                         };
                         pixels.extend_from_slice(&[r, g, b, a]);
                     } else {
-                        pixels.extend_from_slice(&[0, 0, 0, 255]);
+                        return Err(Error::InvalidDecode("bad palette index".into()));
                     }
                 }
                 Ok(pixels)
@@ -523,7 +598,7 @@ fn convert_to_pixels(
                     if (idx as usize) < palette.len() {
                         pixels.extend_from_slice(&palette[idx as usize]);
                     } else {
-                        pixels.extend_from_slice(&[0, 0, 0]);
+                        return Err(Error::InvalidDecode("bad palette index".into()));
                     }
                 }
                 Ok(pixels)

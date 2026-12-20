@@ -147,7 +147,7 @@ impl PngOptions {
     ///
     /// Uses level 6 compression with Adaptive filter selection.
     /// Enables all lossless optimizations (palette reduction, color type
-    /// reduction, alpha optimization, metadata stripping). Defaults to RGBA color type.
+    /// reduction, metadata stripping). Defaults to RGBA color type.
     pub fn balanced(width: u32, height: u32) -> Self {
         Self {
             width,
@@ -155,7 +155,7 @@ impl PngOptions {
             color_type: ColorType::Rgba,
             compression_level: 6,
             filter_strategy: FilterStrategy::Adaptive,
-            optimize_alpha: true,
+            optimize_alpha: false,
             reduce_color_type: true,
             strip_metadata: true,
             reduce_palette: true,
@@ -177,7 +177,7 @@ impl PngOptions {
             color_type: ColorType::Rgba,
             compression_level: 9,
             filter_strategy: FilterStrategy::Bigrams,
-            optimize_alpha: true,
+            optimize_alpha: false,
             reduce_color_type: true,
             strip_metadata: true,
             reduce_palette: true,
@@ -466,6 +466,12 @@ pub fn encode_into(output: &mut Vec<u8>, data: &[u8], options: &PngOptions) -> R
         });
     }
 
+    if options.quantization.mode != QuantizationMode::Off && options.quantization.max_colors == 0 {
+        return Err(Error::CompressionError(
+            "Palette must contain at least one color".into(),
+        ));
+    }
+
     // Check if quantization should be applied
     let should_quantize = match options.quantization.mode {
         QuantizationMode::Off => false,
@@ -581,10 +587,7 @@ pub fn encode_into(output: &mut Vec<u8>, data: &[u8], options: &PngOptions) -> R
     // Write IEND chunk
     write_iend(output);
 
-    // Optionally strip metadata chunks to reduce size
-    if options.strip_metadata {
-        strip_metadata_chunks(output);
-    }
+    // Encoding starts from pixels and emits no metadata chunks.
 
     Ok(())
 }
@@ -735,7 +738,7 @@ fn maybe_reduce_color_type<'a>(
         ColorType::Rgb => {
             if all_gray_rgb(data) {
                 let mut gray = Vec::with_capacity(width * height);
-                for chunk in data.chunks_exact(3) {
+                for chunk in data.as_chunks::<3>().0 {
                     gray.push(chunk[0]);
                 }
                 let bit_depth = reduce_bit_depth(&gray, ColorType::Gray).unwrap_or(8);
@@ -768,7 +771,7 @@ fn maybe_reduce_color_type<'a>(
             let (all_opaque, all_gray) = analyze_rgba(data);
             if all_opaque && all_gray {
                 let mut gray = Vec::with_capacity(width * height);
-                for chunk in data.chunks_exact(4) {
+                for chunk in data.as_chunks::<4>().0 {
                     gray.push(chunk[0]);
                 }
                 let bit_depth = reduce_bit_depth(&gray, ColorType::Gray).unwrap_or(8);
@@ -788,7 +791,7 @@ fn maybe_reduce_color_type<'a>(
                 }
             } else if all_opaque {
                 let mut rgb = Vec::with_capacity(width * height * 3);
-                for chunk in data.chunks_exact(4) {
+                for chunk in data.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&chunk[..3]);
                 }
                 ReducedImage {
@@ -801,7 +804,7 @@ fn maybe_reduce_color_type<'a>(
                 }
             } else if all_gray {
                 let mut ga = Vec::with_capacity(width * height * 2);
-                for chunk in data.chunks_exact(4) {
+                for chunk in data.as_chunks::<4>().0 {
                     ga.push(chunk[0]);
                     ga.push(chunk[3]);
                 }
@@ -849,36 +852,20 @@ fn build_palette(
     let stride = color_type.bytes_per_pixel();
     let pixel_count = width * height;
 
-    // First pass: collect all colors as u32 keys, sort, and deduplicate
-    // This avoids HashMap overhead in WASM builds
-    let mut keys: Vec<u32> = Vec::with_capacity(pixel_count);
-    for chunk in data.chunks_exact(stride) {
-        let key = match color_type {
-            ColorType::Rgb => {
-                ((chunk[0] as u32) << 24)
-                    | ((chunk[1] as u32) << 16)
-                    | ((chunk[2] as u32) << 8)
-                    | 255
+    // Keep a bounded, sorted set. Photos usually rule out a lossless
+    // palette in the first few hundred pixels, regardless of image size.
+    let keys = || {
+        data.chunks_exact(stride)
+            .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c.get(3).copied().unwrap_or(255)]))
+    };
+    let mut sorted_keys = Vec::with_capacity(256);
+    for key in keys() {
+        if let Err(pos) = sorted_keys.binary_search(&key) {
+            if sorted_keys.len() == 256 {
+                return None;
             }
-            ColorType::Rgba => {
-                ((chunk[0] as u32) << 24)
-                    | ((chunk[1] as u32) << 16)
-                    | ((chunk[2] as u32) << 8)
-                    | chunk[3] as u32
-            }
-            _ => unreachable!(),
-        };
-        keys.push(key);
-    }
-
-    // Build sorted unique palette
-    let mut sorted_keys = keys.clone();
-    sorted_keys.sort_unstable();
-    sorted_keys.dedup();
-
-    // Check if within palette limit
-    if sorted_keys.len() > 256 {
-        return None;
+            sorted_keys.insert(pos, key);
+        }
     }
 
     // Build palette from unique keys
@@ -889,7 +876,7 @@ fn build_palette(
 
     // Second pass: map each pixel to its palette index using binary search
     let mut indexed = Vec::with_capacity(pixel_count);
-    for &key in &keys {
+    for key in keys() {
         let idx = sorted_keys.binary_search(&key).unwrap() as u8;
         indexed.push(idx);
     }
@@ -1120,7 +1107,7 @@ fn apply_remapping(
 }
 
 fn all_gray_rgb(data: &[u8]) -> bool {
-    for chunk in data.chunks_exact(3) {
+    for chunk in data.as_chunks::<3>().0 {
         if !(chunk[0] == chunk[1] && chunk[1] == chunk[2]) {
             return false;
         }
@@ -1131,7 +1118,7 @@ fn all_gray_rgb(data: &[u8]) -> bool {
 fn analyze_rgba(data: &[u8]) -> (bool, bool) {
     let mut all_opaque = true;
     let mut all_gray = true;
-    for chunk in data.chunks_exact(4) {
+    for chunk in data.as_chunks::<4>().0 {
         let a = chunk[3];
         if a != 255 {
             all_opaque = false;
@@ -1377,12 +1364,12 @@ fn refine_palette_kmeans(palette: &mut [[u8; 4]], colors: &[ColorCount]) {
 
         // Update palette entries to be centroids of assigned colors
         for (i, acc) in accumulators.iter().enumerate() {
-            if acc.4 > 0 {
+            if let Some(count) = std::num::NonZeroU64::new(acc.4) {
                 palette[i] = [
-                    (acc.0 / acc.4) as u8,
-                    (acc.1 / acc.4) as u8,
-                    (acc.2 / acc.4) as u8,
-                    (acc.3 / acc.4) as u8,
+                    (acc.0 / count) as u8,
+                    (acc.1 / count) as u8,
+                    (acc.2 / count) as u8,
+                    (acc.3 / count) as u8,
                 ];
             }
         }
@@ -1442,61 +1429,59 @@ fn nearest_palette_index(color: [u8; 4], palette: &[[u8; 4]]) -> u8 {
     best_idx
 }
 
-/// Precomputed lookup table for fast nearest-palette-index queries.
-/// Uses 6-6-6 RGB quantization (256K entries) for O(1) lookups with high accuracy.
-/// For colors with alpha < 255, falls back to direct computation.
+/// Populate 6-bit RGB buckets on demand. Zero is a cache miss, so even
+/// palette index 255 can be cached. Translucent samples use exact distances.
 struct PaletteLut {
-    /// LUT for opaque colors: index = (r6 << 12) | (g6 << 6) | b6
-    opaque_lut: Vec<u8>,
-    /// Reference to the palette for transparent color lookups
+    opaque: Vec<u16>,
     palette: Vec<[u8; 4]>,
 }
 
 impl PaletteLut {
-    /// Build a lookup table for the given palette.
     fn new(palette: Vec<[u8; 4]>) -> Self {
-        // Build 6-6-6 RGB LUT for opaque colors (256K entries = 64^3)
-        // Each 8-bit channel is reduced to 6 bits by taking top 6 bits.
-        // This provides 4x better color accuracy than 5-5-5 (32K entries).
-        let mut opaque_lut = vec![0u8; 64 * 64 * 64];
-
-        for r6 in 0..64u8 {
-            for g6 in 0..64u8 {
-                for b6 in 0..64u8 {
-                    // Convert 6-bit back to 8-bit (expand to full range)
-                    // Formula: (val << 2) | (val >> 4) maps 0..63 to 0..255
-                    let r8 = (r6 << 2) | (r6 >> 4);
-                    let g8 = (g6 << 2) | (g6 >> 4);
-                    let b8 = (b6 << 2) | (b6 >> 4);
-
-                    let idx = nearest_palette_index([r8, g8, b8, 255], &palette);
-                    let lut_idx = ((r6 as usize) << 12) | ((g6 as usize) << 6) | (b6 as usize);
-                    opaque_lut[lut_idx] = idx;
-                }
-            }
-        }
-
         Self {
-            opaque_lut,
+            opaque: vec![0; 64 * 64 * 64],
             palette,
         }
     }
 
-    /// Fast lookup of nearest palette index.
     #[inline]
-    fn lookup(&self, r: u8, g: u8, b: u8, a: u8) -> u8 {
-        if a == 255 {
-            // Use precomputed LUT for opaque colors (most common case)
-            let r6 = r >> 2;
-            let g6 = g >> 2;
-            let b6 = b >> 2;
-            let lut_idx = ((r6 as usize) << 12) | ((g6 as usize) << 6) | (b6 as usize);
-            self.opaque_lut[lut_idx]
-        } else {
-            // For transparent colors, compute directly (rare case)
-            nearest_palette_index([r, g, b, a], &self.palette)
+    fn lookup(&mut self, r: u8, g: u8, b: u8, a: u8) -> u8 {
+        if a != 255 {
+            return nearest_palette_index([r, g, b, a], &self.palette);
         }
+        let index = ((r as usize >> 2) << 12) | ((g as usize >> 2) << 6) | (b as usize >> 2);
+        let slot = &mut self.opaque[index];
+        if *slot == 0 {
+            // Use the same representative for each bucket as the eager LUT.
+            let expand = |v: u8| (v & 0xfc) | (v >> 6);
+            *slot = 1
+                + nearest_palette_index([expand(r), expand(g), expand(b), 255], &self.palette)
+                    as u16;
+        }
+        (*slot - 1) as u8
     }
+}
+
+// Take one deterministic sample per interval. Always picking the first
+// pixel can completely miss alternating stripes or repeated transparency.
+fn sampled_colors(data: &[u8], bpp: usize, cap: usize) -> Vec<u32> {
+    let n = data.len() / bpp;
+    let step = n.div_ceil(cap).max(1);
+    let mut state = 0x9e37_79b9u32;
+    data.chunks(step * bpp)
+        .map(|group| {
+            let index = if step == 1 {
+                0
+            } else {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state as usize % (group.len() / bpp)) * bpp
+            };
+            let c = &group[index..index + bpp];
+            u32::from_be_bytes([c[0], c[1], c[2], c.get(3).copied().unwrap_or(255)])
+        })
+        .collect()
 }
 
 /// Quantize an RGB or RGBA image to a palette using median-cut algorithm.
@@ -1517,35 +1502,17 @@ fn quantize_image(
 
     // Build color histogram with sampling for large images.
     // Uses Vec + sort + run-length counting to avoid HashMap overhead in WASM.
-    let total_pixels = data.len() / bpp;
-    let max_samples = 50_000usize;
-    let stride = (total_pixels / max_samples).max(1);
-
-    // Collect sampled color keys
-    let mut keys = Vec::with_capacity(max_samples.min(total_pixels / stride + 1));
-    let mut idx = 0usize;
-    while idx + bpp <= data.len() {
-        let chunk = &data[idx..idx + bpp];
-        let key = match (bpp, chunk) {
-            (3, [r, g, b]) => ((*r as u32) << 24) | ((*g as u32) << 16) | ((*b as u32) << 8) | 255,
-            (4, [r, g, b, a]) => {
-                ((*r as u32) << 24) | ((*g as u32) << 16) | ((*b as u32) << 8) | *a as u32
-            }
-            _ => unreachable!(),
-        };
-        keys.push(key);
-        idx = idx.saturating_add(stride * bpp);
-    }
+    let mut keys = sampled_colors(data, bpp, 50_000);
 
     // Sort and build histogram via run-length counting
     keys.sort_unstable();
     let mut colors: Vec<ColorCount> = Vec::with_capacity(keys.len().min(8192));
     if !keys.is_empty() {
         let mut prev_key = keys[0];
-        let mut count = stride as u32;
+        let mut count = 1u32;
         for &key in keys.iter().skip(1) {
             if key == prev_key {
-                count = count.saturating_add(stride as u32);
+                count += 1;
             } else {
                 colors.push(ColorCount {
                     rgba: [
@@ -1557,7 +1524,7 @@ fn quantize_image(
                     count,
                 });
                 prev_key = key;
-                count = stride as u32;
+                count = 1;
             }
         }
         // Push final color
@@ -1575,7 +1542,12 @@ fn quantize_image(
     // If too many colors, keep only the most frequent ones for median-cut
     let max_histogram_colors = 8192usize;
     if colors.len() > max_histogram_colors {
-        colors.sort_unstable_by(|a, b| b.count.cmp(&a.count));
+        // The histogram is sorted by RGBA. Breaking equal-frequency ties
+        // by position would discard most high-red samples in noisy images.
+        colors.select_nth_unstable_by_key(max_histogram_colors, |c| {
+            let key = u32::from_be_bytes(c.rgba).wrapping_mul(0x9e37_79b9);
+            (std::cmp::Reverse(c.count), key)
+        });
         colors.truncate(max_histogram_colors);
     }
 
@@ -1616,7 +1588,7 @@ fn quantize_image(
     let palette = median_cut_palette(colors, max_colors);
 
     // Build fast lookup table for nearest palette index queries
-    let lut = PaletteLut::new(palette.clone());
+    let mut lut = PaletteLut::new(palette.clone());
 
     if !dithering {
         let mut indices = Vec::with_capacity(width as usize * height as usize);
@@ -1706,38 +1678,11 @@ fn quantize_image(
 /// has a moderate number of colors (more than max_colors but not too many,
 /// indicating it's not a photo).
 fn should_quantize_auto(data: &[u8], bpp: usize, max_colors: usize) -> bool {
-    let total_pixels = data.len() / bpp;
-    if total_pixels == 0 {
+    if !matches!(bpp, 3 | 4) || data.is_empty() || !data.len().is_multiple_of(bpp) {
         return false;
     }
-    let sample_cap = 20_000usize;
-    let stride = (total_pixels / sample_cap).max(1);
     let threshold = max_colors.saturating_mul(32);
-
-    // Collect sampled color keys into a Vec, then sort and deduplicate
-    // This avoids pulling in HashMap/HashSet which adds significant WASM size
-    let mut keys = Vec::with_capacity(sample_cap.min(total_pixels / stride + 1));
-    let mut idx = 0usize;
-    while idx + bpp <= data.len() {
-        let key = match bpp {
-            3 => {
-                let r = data[idx];
-                let g = data[idx + 1];
-                let b = data[idx + 2];
-                ((r as u32) << 16) | ((g as u32) << 8) | b as u32
-            }
-            4 => {
-                let r = data[idx];
-                let g = data[idx + 1];
-                let b = data[idx + 2];
-                let a = data[idx + 3];
-                ((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | a as u32
-            }
-            _ => return false,
-        };
-        keys.push(key);
-        idx = idx.saturating_add(stride * bpp);
-    }
+    let mut keys = sampled_colors(data, bpp, 20_000);
 
     // Sort and count unique values
     keys.sort_unstable();
@@ -1820,6 +1765,19 @@ pub fn encode_indexed_into(
     transparency: Option<&[u8]>,
     options: &PngOptions,
 ) -> Result<()> {
+    if width == 0 || height == 0 {
+        return Err(Error::InvalidDimensions { width, height });
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(Error::ImageTooLarge {
+            width,
+            height,
+            max: MAX_DIMENSION,
+        });
+    }
+    if !(1..=9).contains(&options.compression_level) {
+        return Err(Error::InvalidCompressionLevel(options.compression_level));
+    }
     let palette_len = palette.len();
     if palette_len == 0 || palette_len > 256 {
         return Err(Error::CompressionError(format!(
@@ -1844,6 +1802,9 @@ pub fn encode_indexed_into(
         });
     }
 
+    if palette_len < 256 && data.iter().any(|&idx| idx as usize >= palette_len) {
+        return Err(Error::CompressionError("Index outside palette".into()));
+    }
     output.clear();
     output.reserve(expected_len / 2 + 2048);
 
@@ -1859,7 +1820,7 @@ pub fn encode_indexed_into(
     chunk::write_chunk(output, b"PLTE", &plte_data);
 
     // Write tRNS chunk if transparency provided
-    if let Some(alpha) = transparency {
+    if let Some(alpha) = transparency.filter(|a| !a.is_empty()) {
         chunk::write_chunk(output, b"tRNS", alpha);
     }
 
@@ -1903,6 +1864,7 @@ fn maybe_trim_transparency(alpha: &[u8]) -> Option<Vec<u8>> {
 
 /// Strip non-critical ancillary chunks to reduce output size.
 /// Currently removes tEXt, zTXt, iTXt, and tIME chunks.
+#[cfg(test)]
 fn strip_metadata_chunks(output: &mut Vec<u8>) {
     // PNG layout: signature (8), then chunks: length(4), type(4), data(n), crc(4)
     let mut cursor = 8;
@@ -2200,7 +2162,7 @@ mod tests {
         let balanced = PngOptions::balanced(100, 100);
         assert_eq!(balanced.compression_level, 6);
         assert_eq!(balanced.filter_strategy, FilterStrategy::Adaptive);
-        assert!(balanced.optimize_alpha);
+        assert!(!balanced.optimize_alpha);
         assert!(balanced.reduce_color_type);
         assert!(balanced.reduce_palette);
         assert!(balanced.strip_metadata);
@@ -2209,7 +2171,7 @@ mod tests {
         let max = PngOptions::max(100, 100);
         assert_eq!(max.compression_level, 9);
         assert_eq!(max.filter_strategy, FilterStrategy::Bigrams);
-        assert!(max.optimize_alpha);
+        assert!(!max.optimize_alpha);
         assert!(max.reduce_color_type);
         assert!(max.reduce_palette);
         assert!(max.strip_metadata);
@@ -2998,7 +2960,7 @@ mod tests {
             [0, 0, 255, 255],   // blue
             [255, 255, 0, 255], // yellow
         ];
-        let lut = PaletteLut::new(palette);
+        let mut lut = PaletteLut::new(palette);
 
         // Red should map to index 0
         assert_eq!(lut.lookup(255, 0, 0, 255), 0);
@@ -3014,7 +2976,7 @@ mod tests {
             [255, 0, 0, 255], // opaque red
             [0, 255, 0, 128], // semi-transparent green
         ];
-        let lut = PaletteLut::new(palette);
+        let mut lut = PaletteLut::new(palette);
 
         // Semi-transparent color should use fallback computation
         let idx = lut.lookup(0, 255, 0, 100);
@@ -3576,7 +3538,7 @@ mod tests {
         let opts = PngOptions::from_preset(10, 10, 1);
         assert_eq!(opts.compression_level, 6);
         assert_eq!(opts.filter_strategy, FilterStrategy::Adaptive);
-        assert!(opts.optimize_alpha);
+        assert!(!opts.optimize_alpha);
         assert!(!opts.optimal_compression);
     }
 
@@ -3585,7 +3547,7 @@ mod tests {
         let opts = PngOptions::from_preset(10, 10, 2);
         assert_eq!(opts.compression_level, 9);
         assert_eq!(opts.filter_strategy, FilterStrategy::Bigrams);
-        assert!(opts.optimize_alpha);
+        assert!(!opts.optimize_alpha);
         assert!(opts.optimal_compression);
     }
 

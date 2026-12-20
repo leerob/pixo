@@ -12,11 +12,21 @@ A minimal-dependency, high-performance image compression library written in Rust
 
 ## Features
 
-- **Zero runtime dependencies** — All encoding algorithms implemented from scratch
+- **Dependency-free core** — Use `default-features = false` to disable Rayon and SIMD. Default builds use Rayon for parallel processing.
 - **Entirely in Rust** — No C or C++ codecs required
 - **PNG and JPEG support** — Lossless PNG, lossy PNG (quantization), and lossy JPEG
-- **Small WASM binary** — 159 KB with competitive compression ([benchmarks](./benches/BENCHMARKS.md))
-- **Well-tested** — 86% code coverage, 965 tests ([codebase comparison](./docs/codebase-size-comparison.md))
+- **WebAssembly** — [Build the browser module](./docs/wasm.md) or use the checked-in bindings
+- **Verification** — [Audit and compatibility notes](./AUDIT.md) and [reproducible benchmarks](./benches/BENCHMARKS.md)
+
+## Local verification
+
+```sh
+cargo test --locked --all-features
+cargo test --locked --no-default-features
+cargo run --locked --release --features cli --example workloads
+```
+
+The native decoder is included with `cli`. See [supported formats and limits](./docs/decoding.md).
 
 ## Usage
 

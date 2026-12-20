@@ -1,8 +1,107 @@
-# Comprehensive Benchmark Report
+# Performance audit
 
-Last updated: December 28, 2025
+## Native workloads
 
-This document provides a comprehensive comparison of pixo against other image compression tools, helping you make informed decisions based on your specific requirements.
+The largest measured improvement on an actual image was decoding
+`playground.png`. The original decoder reconstructed canonical Huffman codes
+repeatedly when a symbol missed its fast table. It now computes ranges once
+per table, refills the bit reader in words, and reconstructs rows in place.
+The decoded pixels of all three PNG fixtures match the independent
+`image` decoder byte for byte.
+
+| Operation | Original ms | Updated ms | Speedup | Output check |
+|---|---:|---:|---:|---|
+| Decode playground.png | 5786.424 | 49.791 | 116.2× | Same 21,903,872 pixel bytes |
+| Decode rocket.png | 1184.603 | 15.379 | 77.0× | Same pixels |
+| Decode avatar-color.png | 103.496 | 9.675 | 10.7× | Same pixels |
+| Decode browser.jpg | 94.462 | 28.696 | 3.29× | Corrected inverse transform |
+| Encode rocket, balanced PNG | 400.175 | 175.192 | 2.28× | 1,470,238 bytes, same CRC |
+| Encode rocket, balanced JPEG, quality 85 | 66.140 | 7.989 | 8.28× | 167,844 bytes, same CRC |
+| Quantize and encode RGB, 32×32 | 86.846 | 1.459 | 59.5× | 1,904 bytes, same CRC |
+| Quantize and encode RGB, 128×128 | 90.726 | 8.578 | 10.6× | 13,836 → 17,360 bytes |
+| Quantize and encode RGB, 512×512 | 94.521 | 51.074 | 1.85× | 263,536 bytes, new palette |
+| Lanczos3, half size per axis | 6.880 | 2.496 | 2.76× | Same size and CRC |
+| Lanczos3, same dimensions | 9.651 | 0.050 | 193× | Identity copy only |
+
+Apple Silicon, macOS arm64, rustc 1.100.1, default SIMD and Rayon plus
+`cli`. Each cell is the median of five timed calls after one warmup. File
+reads, checksums and output comparisons happen outside the timer. Each build
+uses its own release settings, so the results include the switch from
+`opt-level = "z"` to `3` for native releases. A consuming crate controls its
+own profile. Timing varies with hardware, power state and image content.
+
+The RGB inputs are generated with a fixed seed and force quantization. The
+new sampler avoids repeating the same column in patterned images. The
+histogram now breaks equal-frequency ties across the color space. This
+retains more color variation and increased the 128×128 file size by 25.5%.
+A separate seeded 128×128 quality test measured a drop in mean absolute
+red-channel error from 29.82 to 10.71 on a 0–255 scale. The alternating
+red/blue test reproduces all pixels exactly.
+
+### Reproduce
+
+Run from the repository root with the original commit available. The
+example can also be run directly via
+`cargo run --locked --release --features cli --example workloads`.
+For identical harness placement on both revisions, use fresh worktrees.
+
+```sh
+scratch=$(mktemp -d)
+git worktree add --detach "$scratch/old" 437bf63
+git worktree add --detach "$scratch/new" HEAD
+for build in old new; do
+  cp examples/workloads.rs "$scratch/$build/src/bin/workloads.rs"
+  (cd "$scratch/$build" && cargo build --locked --release --features cli --bin workloads --bin pixo)
+done
+for build in old new; do
+  (cd "$scratch/$build" && target/release/workloads)
+done
+```
+
+### Peak memory
+
+One end-to-end CLI run per build, including file I/O, using macOS
+`wait4` peak resident memory, yielded 28.62 s and 344.0 MiB before,
+1.10 s and 17.5 MiB after. The resulting PNG files were byte-identical.
+The match cache now stores runs of distances. This highly repetitive
+sample favors that representation. Large inputs can also produce more
+DEFLATE blocks, which can change compressed size.
+
+```sh
+python3 -c 'import sys; sys.stdout.buffer.write(b"P5\n1024 512\n255\n" + bytes(range(256))*2048)' > "$scratch/grid.pgm"
+for build in old new; do
+  /usr/bin/time -l "$scratch/$build/target/release/pixo" "$scratch/grid.pgm" --preset max -o "$scratch/$build.png"
+done
+cmp "$scratch/old.png" "$scratch/new.png"
+```
+
+## WebAssembly
+
+The checked-in module shrank from 166,864 to 158,862 bytes. Node 25.6.1
+loaded the original and rebuilt bindings and timed the exported
+`encodePng` function. The script compares every output byte. Browser
+decode, canvas work, worker messaging and initial module loading are
+excluded. The web API uses balanced automatic quantization, which skips
+quantization for the two higher-diversity samples.
+
+| Seeded RGB | Original ms | Updated ms | Speedup |
+|---|---:|---:|---:|
+| 32×32 | 89.225 | 3.225 | 27.7× |
+| 128×128 | 1.832 | 1.128 | 1.62× |
+| 512×512 | 21.338 | 10.220 | 2.09× |
+
+```sh
+git show 437bf63:web/src/lib/pixo-wasm/pixo.js > "$scratch/old.mjs"
+git show 437bf63:web/src/lib/pixo-wasm/pixo_bg.wasm > "$scratch/old.wasm"
+node web/scripts/bench-wasm.mjs "$scratch/old.mjs" "$scratch/old.wasm"
+```
+
+---
+
+# Archived comparison from December 2025
+
+The remaining tables describe the 2025 release. Third-party comparisons
+and historical coverage numbers were not rerun for this audit.
 
 ## Environment
 

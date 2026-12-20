@@ -4,62 +4,31 @@ Use pixo in browser and Node.js applications via WebAssembly.
 
 ## API
 
-The WASM build exposes a minimal 3-function API:
+The WASM build exposes four image functions.
 
 ```typescript
 encodePng(data: Uint8Array, width: number, height: number, colorType: number, preset: number, lossy: boolean): Uint8Array
 encodeJpeg(data: Uint8Array, width: number, height: number, colorType: number, quality: number, preset: number, subsampling420: boolean): Uint8Array
 bytesPerPixel(colorType: number): number
+resizeImage(data: Uint8Array, srcWidth: number, srcHeight: number, dstWidth: number, dstHeight: number, colorType: number, algorithm: number): Uint8Array
 ```
 
 ## Building
 
-### Prerequisites
-
-- Rust with `wasm32-unknown-unknown` target
-- `wasm-bindgen-cli`
-
-### Build Commands
+Run these commands from the repository root with Node.js and Rust installed.
+The binding generator version must match `Cargo.lock`. Add Binaryen 132
+(`wasm-opt`) to your PATH for the same size optimizations as CI.
 
 ```bash
-# Install the WASM target
 rustup target add wasm32-unknown-unknown
-
-# Install wasm-bindgen CLI
-cargo install wasm-bindgen-cli
-
-# Build the WASM module
-cargo build --target wasm32-unknown-unknown --release --no-default-features --features wasm,simd
-
-# Generate JS bindings (output to web/src/lib/pixo-wasm/)
-wasm-bindgen --target web \
-  --out-dir web/src/lib/pixo-wasm \
-  --out-name pixo \
-  target/wasm32-unknown-unknown/release/pixo.wasm
-
-# (Optional but recommended) Optimize with binaryen for minimal size
-wasm-opt -Oz --strip-debug --strip-dwarf --strip-producers --strip-target-features \
-  --enable-bulk-memory --enable-sign-ext --enable-nontrapping-float-to-int \
-  -o web/src/lib/pixo-wasm/pixo_bg.wasm \
-  web/src/lib/pixo-wasm/pixo_bg.wasm
+cargo install --locked wasm-bindgen-cli --version 0.2.130
+node web/scripts/build-wasm.mjs
 ```
 
-## Troubleshooting
+The script builds the library with `--locked --profile wasm-release
+--no-default-features --features wasm,simd`. This profile retains the metadata
+needed by wasm-bindgen and optimizes for size. It prefers rustup-managed
+tools when both Homebrew and rustup are installed. The generated bindings
+and optimized binary live in `web/src/lib/pixo-wasm`.
 
-### Homebrew + rustup Conflict
-
-If you have both Homebrew Rust and rustup installed, cargo may use the wrong compiler:
-
-```bash
-# Check which rustc is being used
-which rustc  # Should be ~/.cargo/bin/rustc for rustup
-
-# If Homebrew's rustc is used, explicitly set the correct one:
-RUSTC=~/.cargo/bin/rustc cargo build --target wasm32-unknown-unknown --release --features wasm
-```
-
-## Binary Size
-
-The WASM binary is **236 KB** with full PNG and JPEG support. See [benchmarks](../benches/BENCHMARKS.md#4-wasm-binary-size-comparison) for comparisons with other libraries.
-With the size-focused build (`--no-default-features --features wasm,simd`) and
-binaryen optimization, the binary shrinks to **~142 KB** without sacrificing PNG/JPEG functionality.
+See the [benchmark report](../benches/BENCHMARKS.md) for measured size and timings.

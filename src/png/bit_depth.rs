@@ -1,7 +1,7 @@
 //! Bit-depth reduction utilities for PNG.
 //!
 //! Supports lossless reduction from 8-bit to 1/2/4-bit for grayscale and palette images
-//! when all samples fit in the smaller range.
+//! when all samples survive expansion to 8 bits.
 
 use crate::color::ColorType;
 
@@ -33,16 +33,14 @@ fn reduce_gray_bit_depth(data: &[u8]) -> Option<u8> {
     if data.is_empty() {
         return None;
     }
-    let max = data.iter().copied().max().unwrap();
-    if max <= 1 {
-        Some(1)
-    } else if max <= 3 {
-        Some(2)
-    } else if max <= 15 {
-        Some(4)
-    } else {
-        Some(8)
+    // PNG decoders expand packed samples across the full 0..255 range.
+    // Only exact multiples of the expansion factor survive that round trip.
+    for (bits, step) in [(1, 255), (2, 85), (4, 17)] {
+        if data.iter().all(|&v| v % step == 0) {
+            return Some(bits);
+        }
     }
+    Some(8)
 }
 
 #[cfg(test)]
@@ -153,9 +151,9 @@ mod tests {
 
     #[test]
     fn test_reduce_gray_bit_depth() {
-        assert_eq!(reduce_gray_bit_depth(&[0, 1]), Some(1));
-        assert_eq!(reduce_gray_bit_depth(&[0, 2, 3]), Some(2));
-        assert_eq!(reduce_gray_bit_depth(&[0, 15]), Some(4));
+        assert_eq!(reduce_gray_bit_depth(&[0, 255]), Some(1));
+        assert_eq!(reduce_gray_bit_depth(&[0, 85, 170]), Some(2));
+        assert_eq!(reduce_gray_bit_depth(&[0, 17]), Some(4));
         assert_eq!(reduce_gray_bit_depth(&[0, 16]), Some(8));
     }
 
@@ -178,10 +176,10 @@ mod tests {
 
     #[test]
     fn test_reduce_bit_depth_gray() {
-        assert_eq!(reduce_bit_depth(&[0, 1], ColorType::Gray), Some(1));
-        assert_eq!(reduce_bit_depth(&[0, 3], ColorType::Gray), Some(2));
-        assert_eq!(reduce_bit_depth(&[0, 15], ColorType::Gray), Some(4));
-        assert_eq!(reduce_bit_depth(&[0, 255], ColorType::Gray), Some(8));
+        assert_eq!(reduce_bit_depth(&[0, 1], ColorType::Gray), Some(8));
+        assert_eq!(reduce_bit_depth(&[0, 3], ColorType::Gray), Some(8));
+        assert_eq!(reduce_bit_depth(&[0, 15], ColorType::Gray), Some(8));
+        assert_eq!(reduce_bit_depth(&[0, 255], ColorType::Gray), Some(1));
     }
 
     #[test]

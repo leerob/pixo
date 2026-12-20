@@ -1,5 +1,22 @@
 # Decoding: The Other Half of a Codec
 
+## Native decoder support
+
+Enable the `cli` feature to use `pixo::decode`. The PNG decoder accepts
+non-interlaced images, including packed samples and 16-bit inputs, and
+returns 8-bit pixels. Color-key transparency is checked at source precision.
+The JPEG decoder accepts 8-bit baseline grayscale and common single-scan
+YCbCr files with frame-order components. Progressive JPEG encoding is
+available, but the native decoder does not support progressive scans.
+The web app uses the browser for decoding.
+
+The input limit is 256 MiB and the decoded limit is 67,108,864 pixels.
+PNG scanlines including filter bytes must fit in 256 MiB. Invalid lengths,
+missing required data, and unsupported layouts return errors. Applications
+should also bound concurrency and memory per process.
+
+## How decoding works
+
 When you open a JPEG in your photo app, the encoder's work happened long ago, perhaps on a camera, a web server, or your friend's phone. What matters now is the **decoder**: the algorithm that reconstructs viewable pixels from a compact bitstream.
 
 This document explores decoding for both PNG and JPEG, explaining how each encoding step has a corresponding decoding step.

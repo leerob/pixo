@@ -463,7 +463,9 @@ fn encode_with_imagequant(pixels: &[u8], width: u32, height: u32) -> Option<(usi
 
     // Create RGBA buffer (imagequant requires Vec<RGBA>)
     let rgba: Vec<RGBA> = pixels
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|chunk| RGBA::new(chunk[0], chunk[1], chunk[2], 255))
         .collect();
 

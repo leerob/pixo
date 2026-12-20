@@ -24,9 +24,7 @@ use crate::error::{Error, Result};
 
 use dct::dct_2d;
 use huffman::{encode_block, HuffmanTables};
-use progressive::{
-    encode_ac_first, encode_dc_refine, get_dc_code, simple_progressive_script, ScanParams, ScanSpec,
-};
+use progressive::{simple_progressive_script, ScanSpec};
 use quantize::{quantize_block, zigzag_reorder, QuantizationTables};
 
 /// Maximum supported image dimension for JPEG.
@@ -51,7 +49,6 @@ struct EncodeContext<'a> {
     subsampling: Subsampling,
     quant_tables: &'a QuantizationTables,
     huff_tables: &'a HuffmanTables,
-    use_trellis: bool,
 }
 
 /// A vector of quantized 8x8 DCT coefficient blocks.
@@ -377,55 +374,57 @@ pub fn encode_into(output: &mut Vec<u8>, data: &[u8], options: &JpegOptions) -> 
 
     // Create quantization and Huffman tables
     let quant_tables = QuantizationTables::with_quality(options.quality);
-    let huff_tables = if options.optimize_huffman {
-        build_optimized_huffman_tables(
-            data,
-            width,
-            height,
-            color_type,
-            options.subsampling,
-            options.restart_interval,
-            &quant_tables,
-        )
-        .unwrap_or_default()
-    } else {
-        HuffmanTables::default()
-    };
-
-    // Write JPEG headers
     write_soi(output);
     write_app0(output);
     write_dqt(output, &quant_tables);
-
     if options.progressive {
-        // Progressive JPEG encoding
         write_sof2(output, width, height, color_type, options.subsampling);
-        write_dht(output, &huff_tables);
-        if let Some(interval) = options.restart_interval {
-            write_dri(output, interval);
-        }
-
-        // Encode with progressive scans
-        let ctx = EncodeContext {
-            data,
-            width: width as usize,
-            height: height as usize,
-            color_type,
-            subsampling: options.subsampling,
-            quant_tables: &quant_tables,
-            huff_tables: &huff_tables,
-            use_trellis: options.trellis_quant,
-        };
-        encode_progressive(output, &ctx);
     } else {
-        // Baseline JPEG encoding
         write_sof0(output, width, height, color_type, options.subsampling);
-        write_dht(output, &huff_tables);
-        if let Some(interval) = options.restart_interval {
-            write_dri(output, interval);
-        }
+    }
+    if let Some(interval) = options.restart_interval {
+        write_dri(output, interval);
+    }
 
-        // Write scan data
+    if options.progressive || options.optimize_huffman || options.trellis_quant {
+        let side = if color_type == ColorType::Rgb && options.subsampling == Subsampling::S420 {
+            16
+        } else {
+            8
+        };
+        let blocks_per_mcu = if color_type == ColorType::Gray {
+            1
+        } else if side == 16 {
+            6
+        } else {
+            3
+        };
+        let blocks =
+            u64::from(width.div_ceil(side)) * u64::from(height.div_ceil(side)) * blocks_per_mcu;
+        if blocks * 128 > 512 << 20 {
+            return Err(Error::CompressionError(
+                "JPEG coefficient storage exceeds 512 MiB".into(),
+            ));
+        }
+        // Reuse the exact same quantized samples for counting and coding.
+        let planes = compute_all_coefficients(
+            data,
+            width as usize,
+            height as usize,
+            color_type,
+            options.subsampling,
+            &quant_tables,
+            options.trellis_quant,
+        );
+        if options.progressive {
+            encode_progressive(output, options, &planes);
+        } else {
+            encode_baseline_planes(output, options, &planes);
+        }
+    } else {
+        // Keep the single-pass, low-memory fast preset.
+        let huff_tables = HuffmanTables::default();
+        write_dht(output, &huff_tables);
         write_sos(output, color_type);
         let ctx = EncodeContext {
             data,
@@ -435,7 +434,6 @@ pub fn encode_into(output: &mut Vec<u8>, data: &[u8], options: &JpegOptions) -> 
             subsampling: options.subsampling,
             quant_tables: &quant_tables,
             huff_tables: &huff_tables,
-            use_trellis: options.trellis_quant,
         };
         encode_scan(output, &ctx, options.restart_interval);
     }
@@ -647,7 +645,7 @@ fn write_sos(output: &mut Vec<u8>, color_type: ColorType) {
     output.push(0); // Successive approximation
 }
 
-fn write_sos_progressive(output: &mut Vec<u8>, scan: &ScanSpec, color_type: ColorType) {
+fn write_sos_progressive(output: &mut Vec<u8>, scan: &ScanSpec) {
     output.extend_from_slice(&SOS.to_be_bytes());
 
     let num_components = scan.components.len() as u8;
@@ -667,7 +665,13 @@ fn write_sos_progressive(output: &mut Vec<u8>, scan: &ScanSpec, color_type: Colo
 
         // Table selectors: luminance (Y) uses tables 0, chroma uses tables 1
         let is_luminance = comp_id == 0;
-        let table_sel = if is_luminance { 0x00 } else { 0x11 };
+        let table_sel = if is_luminance {
+            0
+        } else if scan.is_dc_scan() {
+            0x10
+        } else {
+            1
+        };
         output.push(table_sel);
     }
 
@@ -677,156 +681,96 @@ fn write_sos_progressive(output: &mut Vec<u8>, scan: &ScanSpec, color_type: Colo
 
     // Successive approximation: high nibble = ah, low nibble = al
     output.push((scan.ah << 4) | scan.al);
-
-    let _ = color_type; // Used for validation in future
 }
 
-fn build_optimized_huffman_tables(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    color_type: ColorType,
-    subsampling: Subsampling,
-    restart_interval: Option<u16>,
-    quant_tables: &QuantizationTables,
-) -> Option<HuffmanTables> {
-    let width = width as usize;
-    let height = height as usize;
+#[derive(Default)]
+struct Frequencies {
+    dc: [[u64; 12]; 2],
+    ac: [AcCounts; 2],
+}
 
-    let mut dc_lum = [0u64; 12];
-    let mut dc_chrom = [0u64; 12];
-    let mut ac_lum = [0u64; 256];
-    let mut ac_chrom = [0u64; 256];
+struct AcCounts([u64; 256]);
+impl Default for AcCounts {
+    fn default() -> Self {
+        Self([0; 256])
+    }
+}
 
-    match (color_type, subsampling) {
-        (ColorType::Gray, _) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-            let total_mcus = ((padded_width / 8) * (padded_height / 8)) as u32;
-            let mut prev_dc_y = 0i16;
-            let mut mcu_count: u32 = 0;
+impl Frequencies {
+    fn tables(&self) -> HuffmanTables {
+        HuffmanTables::optimized_from_counts(
+            &self.dc[0],
+            Some(&self.dc[1]),
+            &self.ac[0].0,
+            Some(&self.ac[1].0),
+        )
+        .unwrap_or_default()
+    }
+}
 
-            for block_y in (0..padded_height).step_by(8) {
-                for block_x in (0..padded_width).step_by(8) {
-                    let (y_block, _, _) =
-                        extract_block(data, width, height, block_x, block_y, color_type);
-                    let y_dct = dct_2d(&y_block);
-                    let y_quant = quantize_block(&y_dct, &quant_tables.luminance_table);
-                    prev_dc_y = count_block(&y_quant, prev_dc_y, true, &mut dc_lum, &mut ac_lum);
+fn restart_at(index: usize, interval: Option<u16>) -> Option<u8> {
+    let interval = usize::from(interval?);
+    (index > 0 && index % interval == 0).then(|| 0xd0 + ((index / interval - 1) % 8) as u8)
+}
 
-                    mcu_count += 1;
-                    // Reset DC prediction at restart boundaries (same logic as encode_scan)
-                    if let Some(interval) = restart_interval {
-                        if interval > 0
-                            && mcu_count.rem_euclid(interval as u32) == 0
-                            && mcu_count < total_mcus
-                        {
-                            prev_dc_y = 0;
-                        }
-                    }
-                }
-            }
-            HuffmanTables::optimized_from_counts(&dc_lum, None, &ac_lum, None)
+fn visit_baseline(
+    opts: &JpegOptions,
+    planes: &YCbCrCoefficients,
+    mut block: impl FnMut(usize, &[i16; 64], Option<u8>),
+) {
+    let (y, cb, cr) = planes;
+    let step = if !cb.is_empty() && opts.subsampling == Subsampling::S420 {
+        4
+    } else {
+        1
+    };
+
+    for (i, chunk) in y.chunks_exact(step).enumerate() {
+        let marker = restart_at(i, opts.restart_interval);
+        block(0, &chunk[0], marker);
+        for b in &chunk[1..] {
+            block(0, b, None);
         }
-        (_, Subsampling::S444) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-            let total_mcus = ((padded_width / 8) * (padded_height / 8)) as u32;
-            let mut prev_dc_y = 0i16;
-            let mut prev_dc_cb = 0i16;
-            let mut prev_dc_cr = 0i16;
-            let mut mcu_count: u32 = 0;
-
-            for block_y in (0..padded_height).step_by(8) {
-                for block_x in (0..padded_width).step_by(8) {
-                    let (y_block, cb_block, cr_block) =
-                        extract_block(data, width, height, block_x, block_y, color_type);
-
-                    let y_quant = quantize_block(&dct_2d(&y_block), &quant_tables.luminance_table);
-                    prev_dc_y = count_block(&y_quant, prev_dc_y, true, &mut dc_lum, &mut ac_lum);
-
-                    let cb_quant =
-                        quantize_block(&dct_2d(&cb_block), &quant_tables.chrominance_table);
-                    prev_dc_cb =
-                        count_block(&cb_quant, prev_dc_cb, false, &mut dc_chrom, &mut ac_chrom);
-
-                    let cr_quant =
-                        quantize_block(&dct_2d(&cr_block), &quant_tables.chrominance_table);
-                    prev_dc_cr =
-                        count_block(&cr_quant, prev_dc_cr, false, &mut dc_chrom, &mut ac_chrom);
-
-                    mcu_count += 1;
-                    // Reset DC prediction at restart boundaries (same logic as encode_scan)
-                    if let Some(interval) = restart_interval {
-                        if interval > 0
-                            && mcu_count.rem_euclid(interval as u32) == 0
-                            && mcu_count < total_mcus
-                        {
-                            prev_dc_y = 0;
-                            prev_dc_cb = 0;
-                            prev_dc_cr = 0;
-                        }
-                    }
-                }
-            }
-
-            HuffmanTables::optimized_from_counts(&dc_lum, Some(&dc_chrom), &ac_lum, Some(&ac_chrom))
-        }
-        (_, Subsampling::S420) => {
-            let padded_width_420 = (width + 15) & !15;
-            let padded_height_420 = (height + 15) & !15;
-            let total_mcus = ((padded_width_420 / 16) * (padded_height_420 / 16)) as u32;
-            let mut prev_dc_y = 0i16;
-            let mut prev_dc_cb = 0i16;
-            let mut prev_dc_cr = 0i16;
-            let mut mcu_count: u32 = 0;
-
-            for mcu_y in (0..padded_height_420).step_by(16) {
-                for mcu_x in (0..padded_width_420).step_by(16) {
-                    let (y_blocks, cb_block, cr_block) =
-                        extract_mcu_420(data, width, height, mcu_x, mcu_y);
-
-                    for y_block in &y_blocks {
-                        let y_quant =
-                            quantize_block(&dct_2d(y_block), &quant_tables.luminance_table);
-                        prev_dc_y =
-                            count_block(&y_quant, prev_dc_y, true, &mut dc_lum, &mut ac_lum);
-                    }
-
-                    let cb_quant =
-                        quantize_block(&dct_2d(&cb_block), &quant_tables.chrominance_table);
-                    prev_dc_cb =
-                        count_block(&cb_quant, prev_dc_cb, false, &mut dc_chrom, &mut ac_chrom);
-
-                    let cr_quant =
-                        quantize_block(&dct_2d(&cr_block), &quant_tables.chrominance_table);
-                    prev_dc_cr =
-                        count_block(&cr_quant, prev_dc_cr, false, &mut dc_chrom, &mut ac_chrom);
-
-                    mcu_count += 1;
-                    // Reset DC prediction at restart boundaries (same logic as encode_scan)
-                    if let Some(interval) = restart_interval {
-                        if interval > 0
-                            && mcu_count.rem_euclid(interval as u32) == 0
-                            && mcu_count < total_mcus
-                        {
-                            prev_dc_y = 0;
-                            prev_dc_cb = 0;
-                            prev_dc_cr = 0;
-                        }
-                    }
-                }
-            }
-
-            HuffmanTables::optimized_from_counts(&dc_lum, Some(&dc_chrom), &ac_lum, Some(&ac_chrom))
+        if !cb.is_empty() {
+            block(1, &cb[i], None);
+            block(2, &cr[i], None);
         }
     }
+}
+
+fn encode_baseline_planes(output: &mut Vec<u8>, opts: &JpegOptions, planes: &YCbCrCoefficients) {
+    let tables = if opts.optimize_huffman {
+        let mut freq = Frequencies::default();
+        let mut prev = [0; 3];
+        visit_baseline(opts, planes, |c, block, marker| {
+            if marker.is_some() {
+                prev.fill(0);
+            }
+            let t = c.min(1);
+            prev[c] = count_block(block, prev[c], &mut freq.dc[t], &mut freq.ac[t].0);
+        });
+        freq.tables()
+    } else {
+        HuffmanTables::default()
+    };
+    write_dht(output, &tables);
+    write_sos(output, opts.color_type);
+    let mut writer = BitWriterMsb::new();
+    let mut prev = [0; 3];
+    visit_baseline(opts, planes, |c, block, marker| {
+        if let Some(marker) = marker {
+            writer.flush();
+            writer.write_bytes(&[0xff, marker]);
+            prev.fill(0);
+        }
+        prev[c] = encode_block(&mut writer, block, prev[c], c == 0, &tables);
+    });
+    output.extend_from_slice(&writer.finish());
 }
 
 fn count_block(
     block: &[i16; 64],
     prev_dc: i16,
-    _is_luminance: bool,
     dc_counts: &mut [u64; 12],
     ac_counts: &mut [u64; 256],
 ) -> i16 {
@@ -869,60 +813,109 @@ fn category_i16(value: i16) -> u8 {
     }
 }
 
-fn encode_progressive(output: &mut Vec<u8>, ctx: &EncodeContext) {
-    // Step 1: Compute all DCT coefficients and store them
-    let (y_coeffs, cb_coeffs, cr_coeffs) = compute_all_coefficients(
-        ctx.data,
-        ctx.width,
-        ctx.height,
-        ctx.color_type,
-        ctx.subsampling,
-        ctx.quant_tables,
-        ctx.use_trellis,
-    );
-
-    // Step 2: Get progressive scan script
-    let script = simple_progressive_script();
-
-    // Step 3: Encode each scan
-    for scan in &script {
-        write_sos_progressive(output, scan, ctx.color_type);
-
-        let mut writer = BitWriterMsb::new();
-
-        if scan.is_dc_scan() {
-            encode_dc_scan(
-                &mut writer,
-                scan,
-                &y_coeffs,
-                &cb_coeffs,
-                &cr_coeffs,
-                ctx.subsampling,
-                ctx.huff_tables,
-            );
-        } else if scan.is_first_scan() {
-            encode_ac_first_scan(
-                &mut writer,
-                scan,
-                &y_coeffs,
-                &cb_coeffs,
-                &cr_coeffs,
-                ctx.subsampling,
-                ctx.huff_tables,
-            );
-        } else {
-            encode_ac_refine_scan(
-                &mut writer,
-                scan,
-                &y_coeffs,
-                &cb_coeffs,
-                &cr_coeffs,
-                ctx.subsampling,
-                ctx.huff_tables,
-            );
+// The spectral selection script uses single-component scans. Each MCU
+// is one real block in raster order, with no interleaved edge padding.
+fn encode_progressive(output: &mut Vec<u8>, opts: &JpegOptions, planes: &YCbCrCoefficients) {
+    let mut script = simple_progressive_script();
+    if opts.color_type == ColorType::Gray {
+        script.retain(|s| s.components == [0]);
+    }
+    let tables = if opts.optimize_huffman {
+        let mut freq = Frequencies::default();
+        for scan in &script {
+            let t = usize::from(scan.components[0] != 0);
+            visit_scan(opts, planes, scan, |event| {
+                if let ScanEvent::Symbol(rs, _) = event {
+                    if scan.is_dc_scan() {
+                        freq.dc[t][rs as usize] += 1;
+                    } else {
+                        freq.ac[t].0[rs as usize] += 1;
+                    }
+                }
+            });
         }
-
+        freq.tables()
+    } else {
+        HuffmanTables::default()
+    };
+    write_dht(output, &tables);
+    for scan in &script {
+        write_sos_progressive(output, scan);
+        let mut writer = BitWriterMsb::new();
+        visit_scan(opts, planes, scan, |event| match event {
+            ScanEvent::Restart(marker) => {
+                writer.flush();
+                writer.write_bytes(&[0xff, marker]);
+            }
+            ScanEvent::Symbol(rs, value) => {
+                tables.write_symbol(&mut writer, scan.is_dc_scan(), scan.components[0] == 0, rs);
+                let size = rs & 15;
+                if size != 0 {
+                    let bits = if value < 0 { value - 1 } else { value };
+                    writer.write_bits((bits as u32) & ((1 << size) - 1), size);
+                }
+            }
+        });
         output.extend_from_slice(&writer.finish());
+    }
+}
+
+enum ScanEvent {
+    Restart(u8),
+    Symbol(u8, i16),
+}
+
+fn visit_scan(
+    opts: &JpegOptions,
+    planes: &YCbCrCoefficients,
+    scan: &ScanSpec,
+    mut emit: impl FnMut(ScanEvent),
+) {
+    let component = scan.components[0];
+    let blocks = [&planes.0, &planes.1, &planes.2][component as usize];
+    let reorder = component == 0
+        && opts.color_type == ColorType::Rgb
+        && opts.subsampling == Subsampling::S420;
+    let cols = (opts.width as usize).div_ceil(8);
+    let rows = (opts.height as usize).div_ceil(8);
+    let count = if reorder { cols * rows } else { blocks.len() };
+    let mut prev = 0;
+    for i in 0..count {
+        if let Some(marker) = restart_at(i, opts.restart_interval) {
+            emit(ScanEvent::Restart(marker));
+            prev = 0;
+        }
+        let idx = if reorder {
+            let (x, y) = (i % cols, i / cols);
+            4 * ((y / 2) * cols.div_ceil(2) + x / 2) + 2 * (y % 2) + x % 2
+        } else {
+            i
+        };
+        let block = &blocks[idx];
+        if scan.is_dc_scan() {
+            let diff = block[0] - prev;
+            emit(ScanEvent::Symbol(category_i16(diff), diff));
+            prev = block[0];
+        } else {
+            let mut zeros = 0u8;
+            for &pos in &quantize::ZIGZAG[scan.ss as usize..=scan.se as usize] {
+                let ac = block[pos];
+                if ac == 0 {
+                    zeros += 1;
+                    continue;
+                }
+                while zeros >= 16 {
+                    emit(ScanEvent::Symbol(0xf0, 0));
+                    zeros -= 16;
+                }
+                emit(ScanEvent::Symbol((zeros << 4) | category_i16(ac), ac));
+                zeros = 0;
+            }
+            // A one-block EOB is also representable by standard AC tables.
+            if zeros != 0 {
+                emit(ScanEvent::Symbol(0, 0));
+            }
+        }
     }
 }
 
@@ -938,31 +931,74 @@ fn compute_all_coefficients(
     quant_tables: &QuantizationTables,
     use_trellis: bool,
 ) -> YCbCrCoefficients {
-    #[cfg(feature = "parallel")]
-    {
-        compute_all_coefficients_parallel(
-            data,
-            width,
-            height,
-            color_type,
-            subsampling,
-            quant_tables,
-            use_trellis,
-        )
-    }
+    let gray = color_type == ColorType::Gray;
+    let subsampled = !gray && subsampling == Subsampling::S420;
+    let side = if subsampled { 16 } else { 8 };
+    let cols = width.div_ceil(side);
+    let count = cols * height.div_ceil(side);
+    let step = if subsampled { 4 } else { 1 };
+    let mut y = vec![[0; 64]; count * step];
+    let mut cb = vec![[0; 64]; if gray { 0 } else { count }];
+    let mut cr = vec![[0; 64]; cb.len()];
 
-    #[cfg(not(feature = "parallel"))]
-    {
-        compute_all_coefficients_sequential(
-            data,
-            width,
-            height,
-            color_type,
-            subsampling,
-            quant_tables,
+    // Write directly into the three planes. Keeping MCU order here avoids
+    // allocating a coordinate vector and a second full set of coefficients.
+    let process = |i: usize, luma: &mut [[i16; 64]], blue: &mut [i16; 64], red: &mut [i16; 64]| {
+        let (x, y) = (i % cols * side, i / cols * side);
+        if subsampled {
+            let (blocks, b, r) =
+                process_mcu_420(data, width, height, x, y, quant_tables, use_trellis);
+            luma.copy_from_slice(&blocks);
+            *blue = b;
+            *red = r;
+        } else {
+            (luma[0], *blue, *red) = process_block_444(
+                data,
+                width,
+                height,
+                x,
+                y,
+                color_type,
+                quant_tables,
+                use_trellis,
+            );
+        }
+    };
+    let process_gray = |i: usize, block: &mut [i16; 64]| {
+        let (samples, _, _) =
+            extract_block(data, width, height, i % cols * 8, i / cols * 8, color_type);
+        *block = quantize_dct(
+            &dct_2d(&samples),
+            &quant_tables.luminance_table,
             use_trellis,
-        )
+        );
+    };
+    #[cfg(feature = "parallel")]
+    if count >= 128 {
+        use rayon::prelude::*;
+        if gray {
+            y.par_iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| process_gray(i, b));
+        } else {
+            y.par_chunks_mut(step)
+                .zip(cb.par_iter_mut())
+                .zip(cr.par_iter_mut())
+                .enumerate()
+                .for_each(|(i, ((l, b), r))| process(i, l, b, r));
+        }
+        return (y, cb, cr);
     }
+    if gray {
+        for (i, b) in y.iter_mut().enumerate() {
+            process_gray(i, b);
+        }
+    } else {
+        for (i, l) in y.chunks_mut(step).enumerate() {
+            process(i, l, &mut cb[i], &mut cr[i]);
+        }
+    }
+    (y, cb, cr)
 }
 
 /// Quantize a DCT block with optional trellis optimization.
@@ -1040,369 +1076,6 @@ fn process_mcu_420(
     );
 
     (y_quants, cb_quant, cr_quant)
-}
-
-/// Sequential implementation of coefficient computation.
-#[cfg_attr(feature = "parallel", allow(dead_code))]
-#[allow(clippy::type_complexity)]
-fn compute_all_coefficients_sequential(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    color_type: ColorType,
-    subsampling: Subsampling,
-    quant_tables: &QuantizationTables,
-    use_trellis: bool,
-) -> YCbCrCoefficients {
-    match (color_type, subsampling) {
-        (ColorType::Gray, _) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-            let block_count = (padded_width / 8) * (padded_height / 8);
-            let mut y_coeffs = Vec::with_capacity(block_count);
-
-            for block_y in (0..padded_height).step_by(8) {
-                for block_x in (0..padded_width).step_by(8) {
-                    let (y_block, _, _) =
-                        extract_block(data, width, height, block_x, block_y, color_type);
-                    let y_quant = quantize_dct(
-                        &dct_2d(&y_block),
-                        &quant_tables.luminance_table,
-                        use_trellis,
-                    );
-                    y_coeffs.push(y_quant);
-                }
-            }
-            (y_coeffs, Vec::new(), Vec::new())
-        }
-        (_, Subsampling::S444) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-            let block_count = (padded_width / 8) * (padded_height / 8);
-            let mut y_coeffs = Vec::with_capacity(block_count);
-            let mut cb_coeffs = Vec::with_capacity(block_count);
-            let mut cr_coeffs = Vec::with_capacity(block_count);
-
-            for block_y in (0..padded_height).step_by(8) {
-                for block_x in (0..padded_width).step_by(8) {
-                    let (y, cb, cr) = process_block_444(
-                        data,
-                        width,
-                        height,
-                        block_x,
-                        block_y,
-                        color_type,
-                        quant_tables,
-                        use_trellis,
-                    );
-                    y_coeffs.push(y);
-                    cb_coeffs.push(cb);
-                    cr_coeffs.push(cr);
-                }
-            }
-            (y_coeffs, cb_coeffs, cr_coeffs)
-        }
-        (_, Subsampling::S420) => {
-            let padded_width_420 = (width + 15) & !15;
-            let padded_height_420 = (height + 15) & !15;
-            let mcu_count = (padded_width_420 / 16) * (padded_height_420 / 16);
-            let mut y_coeffs = Vec::with_capacity(mcu_count * 4);
-            let mut cb_coeffs = Vec::with_capacity(mcu_count);
-            let mut cr_coeffs = Vec::with_capacity(mcu_count);
-
-            for mcu_y in (0..padded_height_420).step_by(16) {
-                for mcu_x in (0..padded_width_420).step_by(16) {
-                    let (y_quants, cb, cr) = process_mcu_420(
-                        data,
-                        width,
-                        height,
-                        mcu_x,
-                        mcu_y,
-                        quant_tables,
-                        use_trellis,
-                    );
-                    y_coeffs.extend_from_slice(&y_quants);
-                    cb_coeffs.push(cb);
-                    cr_coeffs.push(cr);
-                }
-            }
-            (y_coeffs, cb_coeffs, cr_coeffs)
-        }
-    }
-}
-
-/// Parallel implementation of coefficient computation using Rayon.
-#[cfg(feature = "parallel")]
-#[allow(clippy::type_complexity)]
-fn compute_all_coefficients_parallel(
-    data: &[u8],
-    width: usize,
-    height: usize,
-    color_type: ColorType,
-    subsampling: Subsampling,
-    quant_tables: &QuantizationTables,
-    use_trellis: bool,
-) -> YCbCrCoefficients {
-    use rayon::prelude::*;
-
-    match (color_type, subsampling) {
-        (ColorType::Gray, _) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-
-            let coords: Vec<(usize, usize)> = (0..padded_height)
-                .step_by(8)
-                .flat_map(|y| (0..padded_width).step_by(8).map(move |x| (x, y)))
-                .collect();
-
-            let y_coeffs: DctCoefficients = coords
-                .par_iter()
-                .map(|&(block_x, block_y)| {
-                    let (y_block, _, _) =
-                        extract_block(data, width, height, block_x, block_y, color_type);
-                    quantize_dct(
-                        &dct_2d(&y_block),
-                        &quant_tables.luminance_table,
-                        use_trellis,
-                    )
-                })
-                .collect();
-
-            (y_coeffs, Vec::new(), Vec::new())
-        }
-        (_, Subsampling::S444) => {
-            let padded_width = (width + 7) & !7;
-            let padded_height = (height + 7) & !7;
-
-            let coords: Vec<(usize, usize)> = (0..padded_height)
-                .step_by(8)
-                .flat_map(|y| (0..padded_width).step_by(8).map(move |x| (x, y)))
-                .collect();
-
-            let results: Vec<_> = coords
-                .par_iter()
-                .map(|&(block_x, block_y)| {
-                    process_block_444(
-                        data,
-                        width,
-                        height,
-                        block_x,
-                        block_y,
-                        color_type,
-                        quant_tables,
-                        use_trellis,
-                    )
-                })
-                .collect();
-
-            let (y_coeffs, cb_coeffs, cr_coeffs) = unzip3(results);
-            (y_coeffs, cb_coeffs, cr_coeffs)
-        }
-        (_, Subsampling::S420) => {
-            let padded_width_420 = (width + 15) & !15;
-            let padded_height_420 = (height + 15) & !15;
-
-            let coords: Vec<(usize, usize)> = (0..padded_height_420)
-                .step_by(16)
-                .flat_map(|y| (0..padded_width_420).step_by(16).map(move |x| (x, y)))
-                .collect();
-
-            let results: Vec<_> = coords
-                .par_iter()
-                .map(|&(mcu_x, mcu_y)| {
-                    process_mcu_420(data, width, height, mcu_x, mcu_y, quant_tables, use_trellis)
-                })
-                .collect();
-
-            let mut y_coeffs = Vec::with_capacity(results.len() * 4);
-            let mut cb_coeffs = Vec::with_capacity(results.len());
-            let mut cr_coeffs = Vec::with_capacity(results.len());
-
-            for (y_quants, cb, cr) in results {
-                y_coeffs.extend_from_slice(&y_quants);
-                cb_coeffs.push(cb);
-                cr_coeffs.push(cr);
-            }
-
-            (y_coeffs, cb_coeffs, cr_coeffs)
-        }
-    }
-}
-
-/// Unzip a vector of 3-tuples into three vectors.
-#[cfg(feature = "parallel")]
-#[inline]
-fn unzip3<A, B, C>(iter: Vec<(A, B, C)>) -> (Vec<A>, Vec<B>, Vec<C>) {
-    let len = iter.len();
-    let mut a = Vec::with_capacity(len);
-    let mut b = Vec::with_capacity(len);
-    let mut c = Vec::with_capacity(len);
-    for (x, y, z) in iter {
-        a.push(x);
-        b.push(y);
-        c.push(z);
-    }
-    (a, b, c)
-}
-
-fn encode_dc_scan(
-    writer: &mut BitWriterMsb,
-    scan: &ScanSpec,
-    y_coeffs: &[[i16; 64]],
-    cb_coeffs: &[[i16; 64]],
-    cr_coeffs: &[[i16; 64]],
-    subsampling: Subsampling,
-    huff_tables: &HuffmanTables,
-) {
-    let al = scan.al;
-
-    for &comp_id in &scan.components {
-        let coeffs = match comp_id {
-            0 => y_coeffs,
-            1 => cb_coeffs,
-            2 => cr_coeffs,
-            _ => continue,
-        };
-
-        if coeffs.is_empty() {
-            continue;
-        }
-
-        let is_luminance = comp_id == 0;
-        let mut prev_dc = 0i16;
-
-        // For 4:2:0, Y has 4 blocks per MCU, chroma has 1
-        let blocks_per_mcu = if comp_id == 0 {
-            match subsampling {
-                Subsampling::S420 => 4,
-                Subsampling::S444 => 1,
-            }
-        } else {
-            1
-        };
-
-        let _ = blocks_per_mcu; // Used for proper MCU ordering
-
-        for block in coeffs {
-            let dc = block[0];
-            let dc_diff = dc - prev_dc;
-
-            if scan.is_refinement_scan() {
-                // Refinement: output single bit
-                encode_dc_refine(writer, dc, al);
-            } else {
-                // First scan: encode normally but shifted
-                let shifted_dc = dc_diff >> al;
-                let dc_cat = category_i16(shifted_dc);
-                let dc_code = get_dc_code(huff_tables, dc_cat, is_luminance);
-                writer.write_bits(dc_code.0 as u32, dc_code.1);
-
-                if dc_cat > 0 {
-                    let (val_bits, val_len) = encode_dc_value(shifted_dc);
-                    writer.write_bits(val_bits as u32, val_len);
-                }
-            }
-
-            prev_dc = dc;
-        }
-    }
-}
-
-fn encode_dc_value(value: i16) -> (u16, u8) {
-    let cat = category_i16(value);
-    if cat == 0 {
-        return (0, 0);
-    }
-
-    let bits = if value < 0 {
-        (value - 1) as u16
-    } else {
-        value as u16
-    };
-
-    (bits & ((1 << cat) - 1), cat)
-}
-
-fn encode_ac_first_scan(
-    writer: &mut BitWriterMsb,
-    scan: &ScanSpec,
-    y_coeffs: &[[i16; 64]],
-    cb_coeffs: &[[i16; 64]],
-    cr_coeffs: &[[i16; 64]],
-    _subsampling: Subsampling,
-    huff_tables: &HuffmanTables,
-) {
-    for &comp_id in &scan.components {
-        let coeffs = match comp_id {
-            0 => y_coeffs,
-            1 => cb_coeffs,
-            2 => cr_coeffs,
-            _ => continue,
-        };
-
-        if coeffs.is_empty() {
-            continue;
-        }
-
-        let is_luminance = comp_id == 0;
-        let mut eob_run = 0u16;
-
-        for block in coeffs {
-            let scan_params = ScanParams {
-                ss: scan.ss,
-                se: scan.se,
-                al: scan.al,
-                is_luminance,
-            };
-            encode_ac_first(writer, block, &scan_params, &mut eob_run, huff_tables);
-        }
-
-        // Flush any remaining EOB run
-        if eob_run > 0 {
-            progressive::flush_eob_run_public(writer, &mut eob_run, huff_tables, is_luminance);
-        }
-    }
-}
-
-fn encode_ac_refine_scan(
-    writer: &mut BitWriterMsb,
-    scan: &ScanSpec,
-    y_coeffs: &[[i16; 64]],
-    cb_coeffs: &[[i16; 64]],
-    cr_coeffs: &[[i16; 64]],
-    _subsampling: Subsampling,
-    huff_tables: &HuffmanTables,
-) {
-    for &comp_id in &scan.components {
-        let coeffs = match comp_id {
-            0 => y_coeffs,
-            1 => cb_coeffs,
-            2 => cr_coeffs,
-            _ => continue,
-        };
-
-        if coeffs.is_empty() {
-            continue;
-        }
-
-        let is_luminance = comp_id == 0;
-        let mut eob_run = 0u16;
-
-        for block in coeffs {
-            let scan_params = ScanParams {
-                ss: scan.ss,
-                se: scan.se,
-                al: scan.al,
-                is_luminance,
-            };
-            progressive::encode_ac_refine(writer, block, &scan_params, &mut eob_run, huff_tables);
-        }
-
-        // Flush any remaining EOB run
-        if eob_run > 0 {
-            progressive::flush_eob_run_public(writer, &mut eob_run, huff_tables, is_luminance);
-        }
-    }
 }
 
 fn encode_scan(output: &mut Vec<u8>, ctx: &EncodeContext, restart_interval: Option<u16>) {

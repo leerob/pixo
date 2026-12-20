@@ -14,6 +14,7 @@ fn test_adler32_simd_vs_fallback() {
         vec![255],
         vec![0; 16],
         vec![255; 16],
+        vec![255; 5552 * 4 + 31],
         (0..256).map(|i| i as u8).collect(),
         (0..1000).map(|i| (i * 7) as u8).collect(),
         (0..nmax).map(|i| (i % 256) as u8).collect(),
@@ -34,7 +35,6 @@ fn test_adler32_simd_vs_fallback() {
 }
 
 #[test]
-#[ignore]
 fn test_crc32_simd_vs_fallback() {
     let test_cases: Vec<Vec<u8>> = vec![
         vec![],
@@ -206,7 +206,6 @@ proptest! {
     }
 
     #[test]
-    #[ignore]
     fn prop_crc32_simd_fallback_equality(data in proptest::collection::vec(any::<u8>(), 0..5000)) {
         let expected = fallback::crc32(&data);
         let actual = pixo::simd::crc32(&data);
